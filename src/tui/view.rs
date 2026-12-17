@@ -1,0 +1,670 @@
+use super::app::{App, BlockRef, DiffModel, Filter, Focus, Modal};
+use crate::diff::{ConflictChoice, LineTag, MergeEventKind};
+use crate::scan::{EntryData, EntryKind};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+#[derive(Clone)]
+struct DLine {
+    text: String,
+    style: Style,
+}
+
+impl DLine {
+    fn new(text: impl Into<String>, style: Style) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
+fn plain_style() -> Style {
+    Style::default()
+}
+
+fn dim_style() -> Style {
+    Style::default().fg(Color::DarkGray)
+}
+
+fn bold_style() -> Style {
+    Style::default().add_modifier(Modifier::BOLD)
+}
+
+fn cursor_style() -> Style {
+    Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn selected_style() -> Style {
+    Style::default().fg(Color::Green)
+}
+
+struct DetailView {
+    header: Vec<DLine>,
+    body: Vec<DLine>,
+    /// 与 `state.blocks()` 一一对应的 body 起始行号。
+    block_starts: Vec<usize>,
+}
+
+fn preview_lines(data: Option<&EntryData>, max_lines: usize) -> Vec<String> {
+    let Some(data) = data else {
+        return vec!["（文件不存在）".to_string()];
+    };
+    if data.kind == EntryKind::Symlink {
+        return vec![format!(
+            "符号链接 -> {}",
+            data.link_target
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        )];
+    }
+    let Ok(text) = std::str::from_utf8(&data.content) else {
+        return vec![format!("[二进制文件，{} 字节]", data.content.len())];
+    };
+    let mut out = Vec::new();
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if i >= max_lines {
+            out.push(format!("…（仅预览前 {max_lines} 行，共更多行）"));
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        out.push(format!("{:>5} | {}", i + 1, trimmed));
+    }
+    if out.is_empty() {
+        out.push("（空文件）".to_string());
+    }
+    out
+}
+
+fn selection_marker(state: &super::app::CandidateState) -> String {
+    if state.placeholder_selected {
+        return "[P]".to_string();
+    }
+    if state.custom_override.is_some() {
+        return "[E]".to_string();
+    }
+    match &state.model {
+        DiffModel::Added(w)
+        | DiffModel::Deleted(w)
+        | DiffModel::ModifiedWhole(w)
+        | DiffModel::ModeOnly(w) => {
+            if w.selected {
+                "[x]".to_string()
+            } else {
+                "[ ]".to_string()
+            }
+        }
+        DiffModel::TwoWay { diff, selected } => {
+            if selected.is_empty() {
+                "[ ]".to_string()
+            } else {
+                format!("[{}/{}]", selected.len(), diff.hunks.len())
+            }
+        }
+        DiffModel::ThreeWay {
+            diff,
+            selected,
+            resolutions,
+        } => {
+            let selectable = diff.selectable().count();
+            if selected.is_empty() && resolutions.is_empty() {
+                "[ ]".to_string()
+            } else {
+                format!(
+                    "[{}/{} + {}c]",
+                    selected.len(),
+                    selectable,
+                    resolutions.len()
+                )
+            }
+        }
+    }
+}
+
+fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
+    let blocks = state.blocks();
+    let current_block = if app.focus == Focus::Detail {
+        blocks.get(app.detail_cursor).copied()
+    } else {
+        None
+    };
+    let mut header = Vec::new();
+    header.push(DLine::new(
+        format!(
+            "{} {}  {}",
+            state.candidate.kind.short(),
+            state.candidate.rel,
+            selection_marker(state)
+        ),
+        bold_style(),
+    ));
+    for warning in &state.candidate.warnings {
+        header.push(DLine::new(
+            format!("! {warning}"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if state.is_flagged() && !state.secret_ack {
+        header.push(DLine::new(
+            format!(
+                "! 疑似敏感信息：{} 处命中，默认不选（选中时会询问是否用占位符）",
+                state.findings.len()
+            ),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    if let Some(ph) = &state.placeholder
+        && state.placeholder_selected
+    {
+        header.push(DLine::new(
+            format!("占位符已选择：{}", ph.rel),
+            selected_style(),
+        ));
+    }
+    if state.custom_override.is_some() {
+        header.push(DLine::new(
+            "已有编辑器结果（覆盖 hunk 选择；按 n 清除）",
+            Style::default().fg(Color::Magenta),
+        ));
+    }
+
+    let mut body: Vec<DLine> = Vec::new();
+    let mut block_starts: Vec<usize> = Vec::new();
+
+    match &state.model {
+        DiffModel::Added(w) | DiffModel::ModifiedWhole(w) | DiffModel::ModeOnly(w) => {
+            block_starts.push(0);
+            if matches!(&state.model, DiffModel::ModeOnly(_)) {
+                let h_exec = state
+                    .candidate
+                    .home
+                    .as_ref()
+                    .map(|d| d.executable)
+                    .unwrap_or(false);
+                let r_exec = state
+                    .candidate
+                    .repo
+                    .as_ref()
+                    .map(|d| d.executable)
+                    .unwrap_or(false);
+                body.push(DLine::new(
+                    format!("可执行位: 仓库 {r_exec} -> home {h_exec}"),
+                    plain_style(),
+                ));
+            }
+            let data = state.candidate.home.as_ref();
+            let max = 2000;
+            for line in preview_lines(data, max) {
+                body.push(DLine::new(line, plain_style()));
+            }
+            let _ = w;
+        }
+        DiffModel::Deleted(w) => {
+            block_starts.push(0);
+            body.push(DLine::new("将从仓库删除（不动 home）：", plain_style()));
+            for line in preview_lines(state.candidate.repo.as_ref(), 2000) {
+                body.push(DLine::new(line, Style::default().fg(Color::Red)));
+            }
+            let _ = w;
+        }
+        DiffModel::TwoWay { diff, selected } => {
+            for hunk in &diff.hunks {
+                let bidx = block_starts.len();
+                block_starts.push(body.len());
+                let is_selected = selected.contains(&hunk.id);
+                let is_cursor =
+                    current_block == Some(BlockRef::Hunk(hunk.id)) && app.focus == Focus::Detail;
+                let marker = if is_cursor { "▶" } else { " " };
+                let head = format!(
+                    "{marker} ── hunk #{bidx}  {}  +{} -{} ──",
+                    if is_selected {
+                        "[x] 采用 home"
+                    } else {
+                        "[ ] 保留仓库"
+                    },
+                    hunk.added,
+                    hunk.removed
+                );
+                let style = if is_cursor {
+                    cursor_style()
+                } else if is_selected {
+                    selected_style().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                };
+                body.push(DLine::new(head, style));
+                for line in &diff.lines[hunk.display_start..hunk.display_end] {
+                    let (prefix, style) = match line.tag {
+                        LineTag::Equal => ("  ", dim_style()),
+                        LineTag::Delete => {
+                            if is_selected {
+                                ("- ", dim_style())
+                            } else {
+                                ("- ", Style::default().fg(Color::Red))
+                            }
+                        }
+                        LineTag::Insert => {
+                            if is_selected {
+                                ("+ ", Style::default().fg(Color::Green))
+                            } else {
+                                ("+ ", dim_style())
+                            }
+                        }
+                    };
+                    let old_no = line
+                        .old_no
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "·".to_string());
+                    let new_no = line
+                        .new_no
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "·".to_string());
+                    let text = line.text.trim_end_matches(['\r', '\n']);
+                    body.push(DLine::new(
+                        format!("{old_no:>4} {new_no:>4} {prefix}{text}"),
+                        style,
+                    ));
+                }
+            }
+            if diff.hunks.is_empty() {
+                body.push(DLine::new("没有差异 hunk", dim_style()));
+            }
+        }
+        DiffModel::ThreeWay {
+            diff,
+            selected,
+            resolutions,
+        } => {
+            for event in &diff.events {
+                let interactive = event.kind != MergeEventKind::OursOnly;
+                let is_cursor = interactive
+                    && current_block == Some(BlockRef::Event(event.id))
+                    && app.focus == Focus::Detail;
+                if interactive {
+                    block_starts.push(body.len());
+                }
+                let marker = if is_cursor { "▶" } else { " " };
+                match event.kind {
+                    MergeEventKind::OursOnly => {
+                        body.push(DLine::new(
+                            format!("{marker} ── 仓库侧已有改动（自动保留）──"),
+                            Style::default()
+                                .fg(Color::Blue)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        for line in &event.ours_lines {
+                            body.push(DLine::new(
+                                format!("    {}", line.trim_end_matches(['\r', '\n'])),
+                                Style::default().fg(Color::Blue),
+                            ));
+                        }
+                    }
+                    MergeEventKind::TheirsChange => {
+                        let is_selected = selected.contains(&event.id);
+                        let head = format!(
+                            "{marker} ── 可并入变更 {}  {} ──",
+                            event.id,
+                            if is_selected {
+                                "[x] 采用 home"
+                            } else {
+                                "[ ] 保留仓库"
+                            }
+                        );
+                        let style = if is_cursor {
+                            cursor_style()
+                        } else if is_selected {
+                            selected_style().add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().add_modifier(Modifier::BOLD)
+                        };
+                        body.push(DLine::new(head, style));
+                        for line in &event.base_lines {
+                            body.push(DLine::new(
+                                format!("  - {}", line.trim_end_matches(['\r', '\n'])),
+                                if is_selected {
+                                    dim_style()
+                                } else {
+                                    Style::default().fg(Color::Red)
+                                },
+                            ));
+                        }
+                        for line in &event.theirs_lines {
+                            body.push(DLine::new(
+                                format!("  + {}", line.trim_end_matches(['\r', '\n'])),
+                                if is_selected {
+                                    Style::default().fg(Color::Green)
+                                } else {
+                                    dim_style()
+                                },
+                            ));
+                        }
+                    }
+                    MergeEventKind::Conflict => {
+                        let choice = resolutions.get(&event.id).copied();
+                        let state_label = match choice {
+                            None => "未解决（用 o 保留仓库 / t 采用 home / e 编辑器）",
+                            Some(ConflictChoice::KeepOurs) => "保留仓库侧",
+                            Some(ConflictChoice::TakeTheirs) => "采用 home 侧",
+                        };
+                        let head = format!("{marker} ── 冲突 {}  {state_label} ──", event.id);
+                        let style = if is_cursor {
+                            cursor_style()
+                        } else if choice.is_none() {
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            selected_style().add_modifier(Modifier::BOLD)
+                        };
+                        body.push(DLine::new(head, style));
+                        body.push(DLine::new(
+                            "    <<<<<<< 仓库侧",
+                            Style::default().fg(Color::Blue),
+                        ));
+                        for line in &event.ours_lines {
+                            body.push(DLine::new(
+                                format!("    {}", line.trim_end_matches(['\r', '\n'])),
+                                Style::default().fg(Color::Blue),
+                            ));
+                        }
+                        body.push(DLine::new("    =======", dim_style()));
+                        body.push(DLine::new(
+                            "    >>>>>>> home",
+                            Style::default().fg(Color::Green),
+                        ));
+                        for line in &event.theirs_lines {
+                            body.push(DLine::new(
+                                format!("    {}", line.trim_end_matches(['\r', '\n'])),
+                                Style::default().fg(Color::Green),
+                            ));
+                        }
+                    }
+                }
+            }
+            if diff.events.is_empty() {
+                body.push(DLine::new("与 HEAD 相比没有需要处理的改动", dim_style()));
+            }
+        }
+    }
+
+    DetailView {
+        header,
+        body,
+        block_starts,
+    }
+}
+
+fn render_list(frame: &mut Frame, app: &App, area: Rect) {
+    let visible = app.visible_indices();
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let start = if visible.is_empty() || inner_height == 0 {
+        0
+    } else {
+        let cursor = app.list_cursor.min(visible.len().saturating_sub(1));
+        (cursor + 1).saturating_sub(inner_height)
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if visible.is_empty() {
+        lines.push(Line::from("没有待处理的差异"));
+    }
+    for (pos, &idx) in visible.iter().enumerate().skip(start).take(inner_height) {
+        let state = &app.states[idx];
+        let is_current = app.focus == Focus::List && pos == app.list_cursor;
+        let marker = selection_marker(state);
+        let secret = if state.is_flagged() && !state.secret_ack {
+            "!"
+        } else {
+            " "
+        };
+        let text = format!(
+            "{marker} {}{} {}",
+            state.candidate.kind.short(),
+            secret,
+            state.candidate.rel
+        );
+        let style = if is_current {
+            cursor_style()
+        } else if marker != "[ ]" {
+            selected_style()
+        } else {
+            plain_style()
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    let title = format!(
+        " 候选 {} [{}]{} ",
+        visible.len(),
+        app.filter.label(),
+        if app.filter != Filter::All {
+            "（f 切换）"
+        } else {
+            ""
+        }
+    );
+    let paragraph =
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(paragraph, area);
+}
+
+fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(state) = app.current_state() else {
+        let p = Paragraph::new("没有候选文件")
+            .block(Block::default().borders(Borders::ALL).title(" 详情 "));
+        frame.render_widget(p, area);
+        return;
+    };
+    let detail = build_detail(state, app);
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let header_len = detail.header.len();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for line in &detail.header {
+        lines.push(Line::from(Span::styled(line.text.clone(), line.style)));
+    }
+    let current_idx = app.detail_cursor;
+    let block_start = detail.block_starts.get(current_idx).copied().unwrap_or(0);
+    let offset = block_start.saturating_add(app.detail_scroll);
+    let body_height = inner_height.saturating_sub(header_len);
+    if body_height == 0 {
+        // 空间极小时至少显示一行正文
+    }
+    let start = offset.min(detail.body.len());
+    let take = body_height.max(1);
+    for line in detail.body.iter().skip(start).take(take) {
+        lines.push(Line::from(Span::styled(line.text.clone(), line.style)));
+    }
+    let title = format!(
+        " 详情 {} ",
+        match app.focus {
+            Focus::List => "（Tab 进入）",
+            Focus::Detail => "（j/k 选择块，Space 切换，o/t 冲突，c 下一个冲突，e 编辑器）",
+        }
+    );
+    let paragraph = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .wrap(ratatui::widgets::Wrap { trim: false });
+    frame.render_widget(paragraph, area);
+}
+
+fn render_secret_modal(frame: &mut Frame, app: &App, rect: Rect) {
+    let Some(Modal::SecretPrompt {
+        state_idx,
+        findings,
+        placeholder_available,
+        pending,
+    }) = &app.modal
+    else {
+        return;
+    };
+    let rel = app
+        .states
+        .get(*state_idx)
+        .map(|s| s.candidate.rel.as_str())
+        .unwrap_or("?");
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("{rel} 疑似包含敏感信息，默认不选："),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for f in findings.iter().take(12) {
+        let where_ = if f.line == 0 {
+            "文件名".to_string()
+        } else {
+            format!("第 {} 行", f.line)
+        };
+        lines.push(Line::from(format!(
+            "  - {where_}: {}（{}）",
+            f.description, f.rule
+        )));
+    }
+    if findings.len() > 12 {
+        lines.push(Line::from(format!("  … 另有 {} 条", findings.len() - 12)));
+    }
+    lines.push(Line::from(""));
+    if *placeholder_available {
+        lines.push(Line::from(
+            "[p] 创建占位符文件（.example，不含敏感信息；不纳入真实文件）",
+        ));
+    } else {
+        lines.push(Line::from("[p] 创建占位符（不可用：无法生成或目标已存在）"));
+    }
+    lines.push(Line::from("[i] 仍然纳入真实文件（需确认）"));
+    lines.push(Line::from("[s]/Esc 跳过（保持未选）"));
+    let _ = pending;
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" 疑似敏感信息 "),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(Clear, rect);
+    frame.render_widget(p, rect);
+}
+
+fn render_confirm_modal(frame: &mut Frame, app: &App, rect: Rect) {
+    let Some(Modal::ConfirmApply(batch)) = &app.modal else {
+        return;
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("将写入仓库并暂存 {} 个路径：", batch.plans.len()),
+        bold_style(),
+    )));
+    for s in &batch.summaries {
+        lines.push(Line::from(format!("  {s}")));
+    }
+    if !batch.warnings.is_empty() {
+        lines.push(Line::from(""));
+        for w in &batch.warnings {
+            lines.push(Line::from(Span::styled(
+                format!("! {w}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+    if !batch.unconfirmed_secret_indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "! 以上包含疑似敏感信息；按 y 将确认纳入这些文件。",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("[y] 确认写入并暂存    [n]/Esc 取消"));
+    let p = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).title(" 确认应用 "))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(Clear, rect);
+    frame.render_widget(p, rect);
+}
+
+fn render_message_modal(frame: &mut Frame, app: &App, rect: Rect) {
+    let Some(Modal::Message { title, body }) = &app.modal else {
+        return;
+    };
+    let mut lines: Vec<Line<'static>> = body
+        .split('\n')
+        .map(|l| Line::from(l.to_string()))
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from("按任意键关闭"));
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {title} ")),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(Clear, rect);
+    frame.render_widget(p, rect);
+}
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(4),
+        ])
+        .split(area);
+
+    let header_text = format!(
+        "dotsync  仓库: {}  home: {}  候选: {}  跳过: {}",
+        app.repo.display(),
+        app.home.display(),
+        app.states.len(),
+        app.skipped.len()
+    );
+    frame.render_widget(Paragraph::new(header_text).style(bold_style()), chunks[0]);
+
+    let main = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(chunks[1]);
+    render_list(frame, app, main[0]);
+    render_detail(frame, app, main[1]);
+
+    let hints = match app.focus {
+        Focus::List => {
+            "j/k 移动  Tab/Enter 进详情  Space 整文件开关/进详情  a 全选  n 清空  f 筛选  p 占位符  s 应用  q 退出"
+        }
+        Focus::Detail => {
+            "j/k 选块  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  Ctrl-d/u 滚动  Tab 返回列表  s 应用  q 退出"
+        }
+    };
+    let footer = Paragraph::new(format!("{}\n{hints}", app.status))
+        .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(footer, chunks[2]);
+
+    if let Some(modal) = &app.modal {
+        let title_lines = match modal {
+            Modal::Message { body, .. } => body.lines().count() as u16 + 3,
+            Modal::SecretPrompt { findings, .. } => findings.len().min(12) as u16 + 9,
+            Modal::ConfirmApply(batch) => (batch.summaries.len() + batch.warnings.len()) as u16 + 7,
+        };
+        let width = area.width.saturating_sub(4).clamp(1, 100);
+        let height = if area.height > 2 {
+            title_lines.max(5).min(area.height - 2)
+        } else {
+            area.height
+        };
+        let x = area.x + (area.width.saturating_sub(width)) / 2;
+        let y = area.y + (area.height.saturating_sub(height)) / 2;
+        let rect = Rect::new(x, y, width, height);
+        match modal {
+            Modal::Message { .. } => render_message_modal(frame, app, rect),
+            Modal::SecretPrompt { .. } => render_secret_modal(frame, app, rect),
+            Modal::ConfirmApply(_) => render_confirm_modal(frame, app, rect),
+        }
+    }
+}

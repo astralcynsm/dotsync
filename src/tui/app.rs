@@ -1,0 +1,1664 @@
+use crate::apply::{self, FileAction, PlannedChange, TargetData};
+use crate::check::{CheckReport, SecretFinding, SyntaxOutcome, check_content};
+use crate::config::Config;
+use crate::diff::{ConflictChoice, MergeEventKind, ThreeWayDiff, ThreeWayError, TwoWayDiff};
+use crate::git::{self, HeadEntry, HeadKind};
+use crate::paths::safe_join;
+use crate::placeholder::{Placeholder, build_placeholder};
+use crate::scan::{Candidate, ChangeKind, EntryData, EntryKind, ScanResult, scan};
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    List,
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Added,
+    Modified,
+    Deleted,
+}
+
+impl Filter {
+    fn next(self) -> Self {
+        match self {
+            Filter::All => Filter::Added,
+            Filter::Added => Filter::Modified,
+            Filter::Modified => Filter::Deleted,
+            Filter::Deleted => Filter::All,
+        }
+    }
+
+    fn matches(self, kind: ChangeKind) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Added => kind == ChangeKind::Added,
+            Filter::Modified => kind == ChangeKind::Modified,
+            Filter::Deleted => kind == ChangeKind::Deleted,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "全部",
+            Filter::Added => "新增",
+            Filter::Modified => "修改",
+            Filter::Deleted => "删除",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockRef {
+    Whole,
+    Hunk(usize),
+    Event(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WholeState {
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum DiffModel {
+    Added(WholeState),
+    Deleted(WholeState),
+    ModifiedWhole(WholeState),
+    ModeOnly(WholeState),
+    TwoWay {
+        diff: TwoWayDiff,
+        selected: BTreeSet<usize>,
+    },
+    ThreeWay {
+        diff: ThreeWayDiff,
+        selected: BTreeSet<usize>,
+        resolutions: BTreeMap<usize, ConflictChoice>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct CandidateState {
+    pub candidate: Candidate,
+    pub model: DiffModel,
+    /// 针对 home 侧内容的密钥扫描结果。
+    pub findings: Vec<SecretFinding>,
+    pub placeholder: Option<Placeholder>,
+    pub placeholder_selected: bool,
+    pub secret_ack: bool,
+    pub allow_secrets: bool,
+    pub custom_override: Option<Vec<u8>>,
+}
+
+impl CandidateState {
+    pub fn blocks(&self) -> Vec<BlockRef> {
+        match &self.model {
+            DiffModel::Added(_)
+            | DiffModel::Deleted(_)
+            | DiffModel::ModifiedWhole(_)
+            | DiffModel::ModeOnly(_) => vec![BlockRef::Whole],
+            DiffModel::TwoWay { diff, .. } => {
+                diff.hunks.iter().map(|h| BlockRef::Hunk(h.id)).collect()
+            }
+            DiffModel::ThreeWay { diff, .. } => diff
+                .events
+                .iter()
+                .filter(|e| e.kind != MergeEventKind::OursOnly)
+                .map(|e| BlockRef::Event(e.id))
+                .collect(),
+        }
+    }
+
+    pub fn is_flagged(&self) -> bool {
+        !self.findings.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PendingAction {
+    ToggleBlock {
+        state_idx: usize,
+        block_cursor: usize,
+    },
+    SelectAll {
+        state_idx: usize,
+    },
+    SetConflict {
+        state_idx: usize,
+        event_id: usize,
+        choice: ConflictChoice,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ApplyBatch {
+    pub plans: Vec<PlannedChange>,
+    pub summaries: Vec<String>,
+    pub warnings: Vec<String>,
+    pub unconfirmed_secret_indices: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Modal {
+    Message {
+        title: String,
+        body: String,
+    },
+    SecretPrompt {
+        state_idx: usize,
+        findings: Vec<SecretFinding>,
+        placeholder_available: bool,
+        pending: Option<PendingAction>,
+    },
+    ConfirmApply(ApplyBatch),
+}
+
+#[derive(Clone, Debug)]
+pub struct EditorRequest {
+    pub state_idx: usize,
+    pub label: String,
+    pub content: Vec<u8>,
+}
+
+pub enum KeyOutcome {
+    Continue,
+    Quit,
+    Editor(EditorRequest),
+}
+
+pub struct App {
+    pub home: PathBuf,
+    pub repo: PathBuf,
+    pub config: Config,
+    pub states: Vec<CandidateState>,
+    pub skipped: Vec<String>,
+    pub filter: Filter,
+    pub list_cursor: usize,
+    pub focus: Focus,
+    pub detail_cursor: usize,
+    pub detail_scroll: usize,
+    pub modal: Option<Modal>,
+    pub status: String,
+}
+
+fn target_free(base: &Path, rel: &str) -> bool {
+    match safe_join(base, rel) {
+        Ok(path) => {
+            matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == ErrorKind::NotFound)
+        }
+        Err(_) => false,
+    }
+}
+
+fn findings_for(rel: &str, data: Option<&EntryData>) -> Vec<SecretFinding> {
+    match data {
+        Some(d) if d.kind == EntryKind::Regular => crate::check::scan_secrets(rel, &d.content),
+        _ => crate::check::scan_secrets(rel, &[]),
+    }
+}
+
+fn placeholder_for(
+    rel: &str,
+    data: Option<&EntryData>,
+    findings: &[SecretFinding],
+    home: &Path,
+    repo: &Path,
+) -> Option<Placeholder> {
+    if findings.is_empty() {
+        return None;
+    }
+    let data = data?;
+    if data.kind != EntryKind::Regular {
+        return None;
+    }
+    let ph = build_placeholder(rel, data, findings)?;
+    if target_free(home, &ph.rel) && target_free(repo, &ph.rel) && ph.rel != rel {
+        Some(ph)
+    } else {
+        None
+    }
+}
+
+fn head_base(repo: &Path, rel: &str) -> Option<Vec<u8>> {
+    let entry: HeadEntry = git::head_entry(repo, rel).ok().flatten()?;
+    match entry.kind {
+        HeadKind::Regular { .. } => {
+            if std::str::from_utf8(&entry.content).is_ok() {
+                Some(entry.content)
+            } else {
+                None
+            }
+        }
+        HeadKind::Symlink => None,
+    }
+}
+
+#[allow(unused_assignments)]
+fn build_state(candidate: Candidate, home: &Path, repo: &Path) -> CandidateState {
+    let mut model = DiffModel::Added(WholeState::default());
+    let mut findings = Vec::new();
+    let mut placeholder = None;
+
+    match candidate.kind {
+        ChangeKind::Added => {
+            findings = findings_for(&candidate.rel, candidate.home.as_ref());
+            placeholder = placeholder_for(
+                &candidate.rel,
+                candidate.home.as_ref(),
+                &findings,
+                home,
+                repo,
+            );
+            model = DiffModel::Added(WholeState::default());
+        }
+        ChangeKind::Deleted => {
+            model = DiffModel::Deleted(WholeState::default());
+        }
+        ChangeKind::Modified => {
+            let h = candidate.home.as_ref();
+            let r = candidate.repo.as_ref();
+            match (h, r) {
+                (Some(hd), Some(rd)) => {
+                    if hd.kind != rd.kind || hd.kind == EntryKind::Symlink {
+                        findings = findings_for(&candidate.rel, Some(hd));
+                        placeholder =
+                            placeholder_for(&candidate.rel, Some(hd), &findings, home, repo);
+                        model = DiffModel::ModifiedWhole(WholeState::default());
+                    } else if hd.content == rd.content {
+                        // 只有可执行位不同：不涉及内容/密钥。
+                        model = DiffModel::ModeOnly(WholeState::default());
+                    } else {
+                        findings = findings_for(&candidate.rel, Some(hd));
+                        placeholder =
+                            placeholder_for(&candidate.rel, Some(hd), &findings, home, repo);
+                        let home_text = std::str::from_utf8(&hd.content).ok();
+                        let repo_text = std::str::from_utf8(&rd.content).ok();
+                        match (home_text, repo_text) {
+                            (Some(home_text), Some(repo_text)) => {
+                                let use_three_way =
+                                    head_base(repo, &candidate.rel).and_then(|base| {
+                                        let base_text = String::from_utf8(base).ok()?;
+                                        if base_text != repo_text {
+                                            Some((
+                                                base_text,
+                                                repo_text.to_string(),
+                                                home_text.to_string(),
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if let Some((base, ours, theirs)) = use_three_way {
+                                    model = DiffModel::ThreeWay {
+                                        diff: ThreeWayDiff::from_texts(&base, &ours, &theirs),
+                                        selected: BTreeSet::new(),
+                                        resolutions: BTreeMap::new(),
+                                    };
+                                } else {
+                                    model = DiffModel::TwoWay {
+                                        diff: TwoWayDiff::from_text(repo_text, home_text),
+                                        selected: BTreeSet::new(),
+                                    };
+                                }
+                            }
+                            _ => {
+                                model = DiffModel::ModifiedWhole(WholeState::default());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    model = DiffModel::ModifiedWhole(WholeState::default());
+                }
+            }
+        }
+    }
+
+    CandidateState {
+        candidate,
+        model,
+        findings,
+        placeholder,
+        placeholder_selected: false,
+        secret_ack: false,
+        allow_secrets: false,
+        custom_override: None,
+    }
+}
+
+impl App {
+    pub fn new(home: PathBuf, repo: PathBuf, config: Config, scan_result: ScanResult) -> Self {
+        let states = scan_result
+            .candidates
+            .into_iter()
+            .map(|c| build_state(c, &home, &repo))
+            .collect();
+        Self {
+            home,
+            repo,
+            config,
+            states,
+            skipped: scan_result.skipped,
+            filter: Filter::All,
+            list_cursor: 0,
+            focus: Focus::List,
+            detail_cursor: 0,
+            detail_scroll: 0,
+            modal: None,
+            status: "Space 切换/进入，Tab 切换焦点，a 全选，n 清空，s 应用并暂存，q 退出"
+                .to_string(),
+        }
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        let result = scan(&self.home, &self.repo, &self.config)?;
+        let home = self.home.clone();
+        let repo = self.repo.clone();
+        self.states = result
+            .candidates
+            .into_iter()
+            .map(|c| build_state(c, &home, &repo))
+            .collect();
+        self.skipped = result.skipped;
+        self.list_cursor = 0;
+        self.detail_cursor = 0;
+        self.detail_scroll = 0;
+        self.focus = Focus::List;
+        Ok(())
+    }
+
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.states
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.filter.matches(s.candidate.kind))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn current_state_idx(&self) -> Option<usize> {
+        let visible = self.visible_indices();
+        visible.get(self.list_cursor).copied()
+    }
+
+    pub fn current_state(&self) -> Option<&CandidateState> {
+        self.current_state_idx().and_then(|i| self.states.get(i))
+    }
+
+    fn clamp_cursor(&mut self) {
+        let len = self.visible_indices().len();
+        if len == 0 {
+            self.list_cursor = 0;
+        } else if self.list_cursor >= len {
+            self.list_cursor = len - 1;
+        }
+    }
+
+    fn clamp_detail_cursor(&mut self) {
+        let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
+        if blocks_len == 0 {
+            self.detail_cursor = 0;
+        } else if self.detail_cursor >= blocks_len {
+            self.detail_cursor = blocks_len - 1;
+        }
+    }
+
+    fn open_modal_secret(&mut self, state_idx: usize, pending: PendingAction) {
+        let Some(state) = self.states.get(state_idx) else {
+            return;
+        };
+        self.modal = Some(Modal::SecretPrompt {
+            state_idx,
+            findings: state.findings.clone(),
+            placeholder_available: state.placeholder.is_some(),
+            pending: Some(pending),
+        });
+    }
+
+    fn needs_secret_prompt(state: &CandidateState) -> bool {
+        state.is_flagged() && !state.secret_ack
+    }
+
+    fn mark_placeholder(&mut self, state_idx: usize) {
+        if let Some(state) = self.states.get_mut(state_idx) {
+            state.placeholder_selected = true;
+            state.custom_override = None;
+            match &mut state.model {
+                DiffModel::Added(w)
+                | DiffModel::Deleted(w)
+                | DiffModel::ModifiedWhole(w)
+                | DiffModel::ModeOnly(w) => w.selected = false,
+                DiffModel::TwoWay { selected, .. } => selected.clear(),
+                DiffModel::ThreeWay {
+                    selected,
+                    resolutions,
+                    ..
+                } => {
+                    selected.clear();
+                    resolutions.clear();
+                }
+            }
+        }
+    }
+
+    fn clear_state_selection(state: &mut CandidateState) {
+        state.placeholder_selected = false;
+        state.custom_override = None;
+        match &mut state.model {
+            DiffModel::Added(w)
+            | DiffModel::Deleted(w)
+            | DiffModel::ModifiedWhole(w)
+            | DiffModel::ModeOnly(w) => w.selected = false,
+            DiffModel::TwoWay { selected, .. } => selected.clear(),
+            DiffModel::ThreeWay {
+                selected,
+                resolutions,
+                ..
+            } => {
+                selected.clear();
+                resolutions.clear();
+            }
+        }
+    }
+
+    fn toggle_block_no_prompt(&mut self, state_idx: usize, block_cursor: usize) {
+        let Some(state) = self.states.get_mut(state_idx) else {
+            return;
+        };
+        let blocks = state.blocks();
+        let Some(block) = blocks.get(block_cursor).copied() else {
+            return;
+        };
+        match block {
+            BlockRef::Whole => match &mut state.model {
+                DiffModel::Added(w)
+                | DiffModel::Deleted(w)
+                | DiffModel::ModifiedWhole(w)
+                | DiffModel::ModeOnly(w) => {
+                    w.selected = !w.selected;
+                    if w.selected {
+                        state.placeholder_selected = false;
+                        state.custom_override = None;
+                    }
+                }
+                _ => {}
+            },
+            BlockRef::Hunk(id) => {
+                if let DiffModel::TwoWay { selected, .. } = &mut state.model {
+                    state.custom_override = None;
+                    if selected.contains(&id) {
+                        selected.remove(&id);
+                    } else {
+                        selected.insert(id);
+                        state.placeholder_selected = false;
+                    }
+                }
+            }
+            BlockRef::Event(id) => {
+                if let DiffModel::ThreeWay {
+                    diff,
+                    selected,
+                    resolutions,
+                } = &mut state.model
+                {
+                    let Some(event) = diff.events.iter().find(|e| e.id == id) else {
+                        return;
+                    };
+                    match event.kind {
+                        MergeEventKind::TheirsChange => {
+                            state.custom_override = None;
+                            if selected.contains(&id) {
+                                selected.remove(&id);
+                            } else {
+                                selected.insert(id);
+                                state.placeholder_selected = false;
+                            }
+                        }
+                        MergeEventKind::Conflict => {
+                            let next = match resolutions.get(&id).copied() {
+                                None => Some(ConflictChoice::KeepOurs),
+                                Some(ConflictChoice::KeepOurs) => Some(ConflictChoice::TakeTheirs),
+                                Some(ConflictChoice::TakeTheirs) => None,
+                            };
+                            match next {
+                                Some(choice) => {
+                                    resolutions.insert(id, choice);
+                                    state.custom_override = None;
+                                }
+                                None => {
+                                    resolutions.remove(&id);
+                                }
+                            }
+                        }
+                        MergeEventKind::OursOnly => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_block(&mut self, state_idx: usize, block_cursor: usize, confirmed: bool) {
+        let Some(state) = self.states.get(state_idx) else {
+            return;
+        };
+        let blocks = state.blocks();
+        let Some(block) = blocks.get(block_cursor).copied() else {
+            return;
+        };
+        // 判断本次操作是否会“选中/采用”home 侧内容。
+        let will_select = match (&state.model, block) {
+            (
+                DiffModel::Added(w) | DiffModel::ModifiedWhole(w) | DiffModel::ModeOnly(w),
+                BlockRef::Whole,
+            ) => !w.selected,
+            (DiffModel::Deleted(_), BlockRef::Whole) => false,
+            (DiffModel::TwoWay { selected, .. }, BlockRef::Hunk(id)) => !selected.contains(&id),
+            (
+                DiffModel::ThreeWay {
+                    diff,
+                    selected,
+                    resolutions,
+                },
+                BlockRef::Event(id),
+            ) => {
+                let Some(event) = diff.events.iter().find(|e| e.id == id) else {
+                    return;
+                };
+                match event.kind {
+                    MergeEventKind::TheirsChange => !selected.contains(&id),
+                    MergeEventKind::Conflict => {
+                        matches!(resolutions.get(&id), Some(ConflictChoice::KeepOurs))
+                    }
+                    MergeEventKind::OursOnly => false,
+                }
+            }
+            _ => false,
+        };
+        if will_select && Self::needs_secret_prompt(state) && !confirmed {
+            self.open_modal_secret(
+                state_idx,
+                PendingAction::ToggleBlock {
+                    state_idx,
+                    block_cursor,
+                },
+            );
+            return;
+        }
+        self.toggle_block_no_prompt(state_idx, block_cursor);
+    }
+
+    fn select_all(&mut self, state_idx: usize, confirmed: bool) {
+        let Some(state) = self.states.get(state_idx) else {
+            return;
+        };
+        let has_new_selection = match &state.model {
+            DiffModel::Added(w) | DiffModel::ModifiedWhole(w) | DiffModel::ModeOnly(w) => {
+                !w.selected
+            }
+            DiffModel::Deleted(_) => false,
+            DiffModel::TwoWay { diff, selected } => {
+                diff.hunks.iter().any(|h| !selected.contains(&h.id))
+            }
+            DiffModel::ThreeWay { diff, selected, .. } => {
+                diff.selectable().any(|e| !selected.contains(&e.id))
+            }
+        };
+        if has_new_selection && Self::needs_secret_prompt(state) && !confirmed {
+            self.open_modal_secret(state_idx, PendingAction::SelectAll { state_idx });
+            return;
+        }
+        let Some(state) = self.states.get_mut(state_idx) else {
+            return;
+        };
+        state.custom_override = None;
+        match &mut state.model {
+            DiffModel::Added(w)
+            | DiffModel::Deleted(w)
+            | DiffModel::ModifiedWhole(w)
+            | DiffModel::ModeOnly(w) => {
+                w.selected = true;
+                state.placeholder_selected = false;
+            }
+            DiffModel::TwoWay { diff, selected } => {
+                selected.clear();
+                selected.extend(diff.hunks.iter().map(|h| h.id));
+                state.placeholder_selected = false;
+            }
+            DiffModel::ThreeWay { diff, selected, .. } => {
+                selected.clear();
+                selected.extend(diff.selectable().map(|e| e.id));
+                state.placeholder_selected = false;
+            }
+        }
+    }
+
+    fn set_conflict(
+        &mut self,
+        state_idx: usize,
+        event_id: usize,
+        choice: ConflictChoice,
+        confirmed: bool,
+    ) {
+        let Some(state) = self.states.get(state_idx) else {
+            return;
+        };
+        if choice == ConflictChoice::TakeTheirs && Self::needs_secret_prompt(state) && !confirmed {
+            self.open_modal_secret(
+                state_idx,
+                PendingAction::SetConflict {
+                    state_idx,
+                    event_id,
+                    choice,
+                },
+            );
+            return;
+        }
+        if let Some(state) = self.states.get_mut(state_idx)
+            && let DiffModel::ThreeWay { resolutions, .. } = &mut state.model
+        {
+            resolutions.insert(event_id, choice);
+            state.custom_override = None;
+        }
+    }
+
+    fn apply_pending(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::ToggleBlock {
+                state_idx,
+                block_cursor,
+            } => self.toggle_block(state_idx, block_cursor, true),
+            PendingAction::SelectAll { state_idx } => self.select_all(state_idx, true),
+            PendingAction::SetConflict {
+                state_idx,
+                event_id,
+                choice,
+            } => self.set_conflict(state_idx, event_id, choice, true),
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.modal.clone() else {
+            return;
+        };
+        match modal {
+            // 占位符选项不会触发待处理的选择动作；其余模态键逻辑如下。
+            Modal::Message { .. } => {
+                self.modal = None;
+            }
+            Modal::SecretPrompt {
+                state_idx,
+                placeholder_available,
+                pending,
+                ..
+            } => match key.code {
+                KeyCode::Char('p') if placeholder_available => {
+                    self.mark_placeholder(state_idx);
+                    self.modal = None;
+                    self.status = "已选择占位符（真实文件不会纳入）".to_string();
+                }
+                KeyCode::Char('i') => {
+                    if let Some(state) = self.states.get_mut(state_idx) {
+                        state.secret_ack = true;
+                        state.allow_secrets = true;
+                    }
+                    self.modal = None;
+                    if let Some(action) = pending {
+                        self.apply_pending(action);
+                    }
+                }
+                KeyCode::Char('s') | KeyCode::Esc => {
+                    self.modal = None;
+                    self.status = "已跳过该文件".to_string();
+                }
+                _ => {}
+            },
+            Modal::ConfirmApply(batch) => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.modal = None;
+                    let mut batch = batch;
+                    for &idx in &batch.unconfirmed_secret_indices {
+                        if let Some(plan) = batch.plans.get_mut(idx) {
+                            plan.allow_secrets = true;
+                        }
+                    }
+                    match apply::execute(&self.repo, &self.home, &self.config, &batch.plans) {
+                        Ok(summary) => {
+                            let n = summary.changed.len();
+                            if let Err(e) = self.reload() {
+                                self.modal = Some(Modal::Message {
+                                    title: "重新扫描失败".to_string(),
+                                    body: format!("{e:#}"),
+                                });
+                            } else {
+                                self.status = format!("已写入并暂存 {n} 个文件");
+                            }
+                        }
+                        Err(e) => {
+                            self.modal = Some(Modal::Message {
+                                title: "应用失败".to_string(),
+                                body: format!("{e:#}"),
+                            });
+                        }
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.modal = None;
+                    self.status = "已取消".to_string();
+                }
+                _ => {}
+            },
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        if self.modal.is_some() {
+            self.handle_modal_key(key);
+            return KeyOutcome::Continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.detail_scroll = self.detail_scroll.saturating_add(10);
+                    return KeyOutcome::Continue;
+                }
+                KeyCode::Char('u') => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
+                    return KeyOutcome::Continue;
+                }
+                KeyCode::Char('c') => return KeyOutcome::Quit,
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::Char('q') => return KeyOutcome::Quit,
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::List => Focus::Detail,
+                    Focus::Detail => Focus::List,
+                };
+                self.detail_scroll = 0;
+                self.clamp_detail_cursor();
+            }
+            KeyCode::Enter if self.focus == Focus::List => {
+                self.focus = Focus::Detail;
+                self.detail_scroll = 0;
+                self.clamp_detail_cursor();
+            }
+            KeyCode::Esc if self.focus == Focus::Detail => {
+                self.focus = Focus::List;
+            }
+            KeyCode::Char('f') if self.focus == Focus::List => {
+                self.filter = self.filter.next();
+                self.list_cursor = 0;
+                self.detail_cursor = 0;
+                self.detail_scroll = 0;
+                self.clamp_cursor();
+            }
+            KeyCode::Up | KeyCode::Char('k') => match self.focus {
+                Focus::List => {
+                    self.list_cursor = self.list_cursor.saturating_sub(1);
+                    self.detail_cursor = 0;
+                    self.detail_scroll = 0;
+                }
+                Focus::Detail => {
+                    self.detail_cursor = self.detail_cursor.saturating_sub(1);
+                    self.detail_scroll = 0;
+                }
+            },
+            KeyCode::Down | KeyCode::Char('j') => match self.focus {
+                Focus::List => {
+                    let len = self.visible_indices().len();
+                    if self.list_cursor + 1 < len {
+                        self.list_cursor += 1;
+                    }
+                    self.detail_cursor = 0;
+                    self.detail_scroll = 0;
+                }
+                Focus::Detail => {
+                    let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
+                    if self.detail_cursor + 1 < blocks_len {
+                        self.detail_cursor += 1;
+                    }
+                    self.detail_scroll = 0;
+                }
+            },
+            KeyCode::Char(' ') => match self.focus {
+                Focus::List => {
+                    if let Some(idx) = self.current_state_idx() {
+                        let is_whole = self.states[idx].blocks() == vec![BlockRef::Whole];
+                        if is_whole {
+                            self.toggle_block(idx, 0, false);
+                        } else {
+                            self.focus = Focus::Detail;
+                            self.detail_scroll = 0;
+                            self.clamp_detail_cursor();
+                            self.status = "已进入详情：用 j/k 选择 hunk，Space 切换".to_string();
+                        }
+                    }
+                }
+                Focus::Detail => {
+                    if let Some(idx) = self.current_state_idx() {
+                        self.toggle_block(idx, self.detail_cursor, false);
+                    }
+                }
+            },
+            KeyCode::Char('a') => {
+                if let Some(idx) = self.current_state_idx() {
+                    self.select_all(idx, false);
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some(idx) = self.current_state_idx() {
+                    Self::clear_state_selection(&mut self.states[idx]);
+                    self.status = "已清空当前文件的选择".to_string();
+                }
+            }
+            KeyCode::Char('o') if self.focus == Focus::Detail => {
+                if let Some(idx) = self.current_state_idx()
+                    && let Some(block) = self.states[idx].blocks().get(self.detail_cursor).copied()
+                    && let BlockRef::Event(event_id) = block
+                    && self.states[idx].blocks().iter().any(|_| true)
+                {
+                    let is_conflict = matches!(
+                        &self.states[idx].model,
+                        DiffModel::ThreeWay { diff, .. }
+                            if diff.events.iter().any(|e| e.id == event_id && e.kind == MergeEventKind::Conflict)
+                    );
+                    if is_conflict {
+                        self.set_conflict(idx, event_id, ConflictChoice::KeepOurs, false);
+                    }
+                }
+            }
+            KeyCode::Char('t') if self.focus == Focus::Detail => {
+                if let Some(idx) = self.current_state_idx()
+                    && let Some(block) = self.states[idx].blocks().get(self.detail_cursor).copied()
+                    && let BlockRef::Event(event_id) = block
+                {
+                    let is_conflict = matches!(
+                        &self.states[idx].model,
+                        DiffModel::ThreeWay { diff, .. }
+                            if diff.events.iter().any(|e| e.id == event_id && e.kind == MergeEventKind::Conflict)
+                    );
+                    if is_conflict {
+                        self.set_conflict(idx, event_id, ConflictChoice::TakeTheirs, false);
+                    }
+                }
+            }
+            KeyCode::Char('c') if self.focus == Focus::Detail => {
+                self.jump_next_conflict();
+            }
+            KeyCode::Char('e') if self.focus == Focus::Detail => {
+                if let Some(idx) = self.current_state_idx() {
+                    if let Some(req) = self.build_editor_request(idx) {
+                        return KeyOutcome::Editor(req);
+                    } else {
+                        self.status = "当前文件不支持编辑器合并".to_string();
+                    }
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(idx) = self.current_state_idx() {
+                    if !self.states[idx].findings.is_empty() {
+                        let Some(state) = self.states.get(idx) else {
+                            return KeyOutcome::Continue;
+                        };
+                        self.modal = Some(Modal::SecretPrompt {
+                            state_idx: idx,
+                            findings: state.findings.clone(),
+                            placeholder_available: state.placeholder.is_some(),
+                            pending: None,
+                        });
+                    } else {
+                        self.status = "当前文件没有疑似敏感信息".to_string();
+                    }
+                }
+            }
+            KeyCode::Char('s') => match self.build_batch() {
+                Ok(batch) => {
+                    if batch.plans.is_empty() {
+                        self.status = "没有选中的改动".to_string();
+                    } else {
+                        self.modal = Some(Modal::ConfirmApply(batch));
+                    }
+                }
+                Err(msg) => {
+                    self.modal = Some(Modal::Message {
+                        title: "无法应用".to_string(),
+                        body: msg,
+                    });
+                }
+            },
+            _ => {}
+        }
+        self.clamp_cursor();
+        self.clamp_detail_cursor();
+        KeyOutcome::Continue
+    }
+
+    fn jump_next_conflict(&mut self) {
+        let Some(idx) = self.current_state_idx() else {
+            return;
+        };
+        let blocks = self.states[idx].blocks();
+        if blocks.is_empty() {
+            return;
+        }
+        let conflict_ids: Vec<usize> = match &self.states[idx].model {
+            DiffModel::ThreeWay { diff, .. } => diff.conflicts().map(|e| e.id).collect(),
+            _ => Vec::new(),
+        };
+        if conflict_ids.is_empty() {
+            self.status = "当前文件没有冲突块".to_string();
+            return;
+        }
+        let current = self.detail_cursor.min(blocks.len() - 1);
+        for step in 1..=blocks.len() {
+            let pos = (current + step) % blocks.len();
+            if let BlockRef::Event(id) = blocks[pos]
+                && conflict_ids.contains(&id)
+            {
+                self.detail_cursor = pos;
+                self.detail_scroll = 0;
+                self.focus = Focus::Detail;
+                self.status = format!("跳到冲突块 #{id}");
+                return;
+            }
+        }
+    }
+
+    fn build_editor_request(&self, state_idx: usize) -> Option<EditorRequest> {
+        let state = self.states.get(state_idx)?;
+        let content = match &state.model {
+            DiffModel::TwoWay { diff, selected } => state
+                .custom_override
+                .clone()
+                .unwrap_or_else(|| diff.apply(selected)),
+            DiffModel::ThreeWay {
+                diff,
+                selected,
+                resolutions,
+            } => state
+                .custom_override
+                .clone()
+                .unwrap_or_else(|| render_three_way_editable(diff, selected, resolutions)),
+            _ => return None,
+        };
+        Some(EditorRequest {
+            state_idx,
+            label: state.candidate.rel.clone(),
+            content,
+        })
+    }
+
+    pub fn apply_editor_result(
+        &mut self,
+        state_idx: usize,
+        result: std::result::Result<Vec<u8>, String>,
+    ) {
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.modal = Some(Modal::Message {
+                    title: "编辑器失败".to_string(),
+                    body: e,
+                });
+                return;
+            }
+        };
+        let Some(state) = self.states.get(state_idx) else {
+            return;
+        };
+        let rel = state.candidate.rel.clone();
+        let report = check_content(&rel, &bytes, false);
+        if !report.markers.is_empty() {
+            self.modal = Some(Modal::Message {
+                title: "编辑器结果仍有冲突标记".to_string(),
+                body: format!(
+                    "{} 第 {} 行: {}",
+                    rel, report.markers[0].line, report.markers[0].message
+                ),
+            });
+            return;
+        }
+        if let Some(SyntaxOutcome::Failed(msg)) = &report.syntax {
+            self.modal = Some(Modal::Message {
+                title: "编辑器结果语法校验失败".to_string(),
+                body: format!("{rel}: {msg}"),
+            });
+            return;
+        }
+        if let Some(state) = self.states.get_mut(state_idx) {
+            state.custom_override = Some(bytes);
+            state.placeholder_selected = false;
+            if !report.secrets.is_empty() {
+                state.findings = report.secrets;
+                state.allow_secrets = false;
+                state.secret_ack = false;
+            }
+            self.status = format!("已保存 {rel} 的编辑器结果（尚未暂存）");
+        }
+    }
+
+    fn build_plan(
+        plan_rel: &str,
+        kind: ChangeKind,
+        action: FileAction,
+        expected_home: Option<crate::scan::Fingerprint>,
+        expected_repo: Option<crate::scan::Fingerprint>,
+        allow_secrets: bool,
+        report_target: Option<(&str, &[u8], bool)>,
+    ) -> std::result::Result<(PlannedChange, CheckReport), String> {
+        let rel = plan_rel.to_string();
+        let report = if let Some((r, content, is_symlink)) = report_target {
+            let rep = check_content(r, content, is_symlink);
+            if let Some(marker) = rep.markers.first() {
+                return Err(format!("{r} 仍包含冲突标记（第 {} 行）", marker.line));
+            }
+            if let Some(SyntaxOutcome::Failed(msg)) = &rep.syntax {
+                return Err(format!("{r} 语法校验失败: {msg}"));
+            }
+            rep
+        } else {
+            CheckReport::default()
+        };
+        Ok((
+            PlannedChange {
+                rel,
+                kind,
+                expected_home,
+                expected_repo,
+                action,
+                allow_secrets,
+            },
+            report,
+        ))
+    }
+
+    pub fn build_batch(&self) -> std::result::Result<ApplyBatch, String> {
+        let mut batch = ApplyBatch {
+            plans: Vec::new(),
+            summaries: Vec::new(),
+            warnings: Vec::new(),
+            unconfirmed_secret_indices: Vec::new(),
+        };
+
+        for state in &self.states {
+            let rel = &state.candidate.rel;
+            let home_data = state.candidate.home.as_ref();
+            let repo_data = state.candidate.repo.as_ref();
+
+            // 占位符独立于真实文件；选择占位符时真实文件的选择已被清空。
+            if state.placeholder_selected
+                && let Some(ph) = &state.placeholder
+            {
+                let is_symlink = false;
+                let (plan, report) = Self::build_plan(
+                    &ph.rel,
+                    ChangeKind::Added,
+                    FileAction::Write(TargetData::Regular {
+                        content: ph.content.clone(),
+                        executable: ph.executable,
+                    }),
+                    None,
+                    None,
+                    false,
+                    Some((&ph.rel, &ph.content, is_symlink)),
+                )?;
+                push_with_report(
+                    &mut batch,
+                    plan,
+                    report,
+                    format!("A {}（占位符）", ph.rel),
+                    &ph.rel,
+                );
+            }
+
+            match &state.model {
+                DiffModel::Added(w) => {
+                    if !w.selected {
+                        continue;
+                    }
+                    let Some(hd) = home_data else { continue };
+                    if state.placeholder_selected {
+                        continue;
+                    }
+                    let allow = state.allow_secrets;
+                    match hd.kind {
+                        EntryKind::Regular => {
+                            let content = hd.content.clone();
+                            let (plan, report) = Self::build_plan(
+                                rel,
+                                ChangeKind::Added,
+                                FileAction::Write(TargetData::Regular {
+                                    content: content.clone(),
+                                    executable: hd.executable,
+                                }),
+                                Some(hd.fingerprint.clone()),
+                                None,
+                                allow,
+                                Some((rel.as_str(), content.as_slice(), false)),
+                            )?;
+                            push_with_report(&mut batch, plan, report, format!("A {rel}"), rel);
+                        }
+                        EntryKind::Symlink => {
+                            use std::os::unix::ffi::OsStrExt;
+                            let target = hd.link_target.clone().unwrap_or_default();
+                            let target_bytes = target.as_os_str().as_bytes().to_vec();
+                            let (plan, report) = Self::build_plan(
+                                rel,
+                                ChangeKind::Added,
+                                FileAction::Write(TargetData::Symlink { target }),
+                                Some(hd.fingerprint.clone()),
+                                None,
+                                allow,
+                                Some((rel.as_str(), target_bytes.as_slice(), true)),
+                            )?;
+                            push_with_report(
+                                &mut batch,
+                                plan,
+                                report,
+                                format!("A {rel}（符号链接）"),
+                                rel,
+                            );
+                        }
+                    }
+                }
+                DiffModel::Deleted(w) => {
+                    if !w.selected {
+                        continue;
+                    }
+                    let Some(rd) = repo_data else { continue };
+                    let plan = PlannedChange {
+                        rel: rel.clone(),
+                        kind: ChangeKind::Deleted,
+                        expected_home: None,
+                        expected_repo: Some(rd.fingerprint.clone()),
+                        action: FileAction::Delete,
+                        allow_secrets: false,
+                    };
+                    batch.plans.push(plan);
+                    batch.summaries.push(format!("D {rel}"));
+                }
+                DiffModel::ModifiedWhole(w) => {
+                    if !w.selected || state.placeholder_selected {
+                        continue;
+                    }
+                    let (Some(hd), Some(rd)) = (home_data, repo_data) else {
+                        continue;
+                    };
+                    let allow = state.allow_secrets;
+                    match hd.kind {
+                        EntryKind::Regular => {
+                            let content = hd.content.clone();
+                            let (plan, report) = Self::build_plan(
+                                rel,
+                                ChangeKind::Modified,
+                                FileAction::Write(TargetData::Regular {
+                                    content: content.clone(),
+                                    executable: hd.executable,
+                                }),
+                                Some(hd.fingerprint.clone()),
+                                Some(rd.fingerprint.clone()),
+                                allow,
+                                Some((rel.as_str(), content.as_slice(), false)),
+                            )?;
+                            push_with_report(
+                                &mut batch,
+                                plan,
+                                report,
+                                format!("M {rel}（整文件）"),
+                                rel,
+                            );
+                        }
+                        EntryKind::Symlink => {
+                            use std::os::unix::ffi::OsStrExt;
+                            let target = hd.link_target.clone().unwrap_or_default();
+                            let target_bytes = target.as_os_str().as_bytes().to_vec();
+                            let (plan, report) = Self::build_plan(
+                                rel,
+                                ChangeKind::Modified,
+                                FileAction::Write(TargetData::Symlink { target }),
+                                Some(hd.fingerprint.clone()),
+                                Some(rd.fingerprint.clone()),
+                                allow,
+                                Some((rel.as_str(), target_bytes.as_slice(), true)),
+                            )?;
+                            push_with_report(
+                                &mut batch,
+                                plan,
+                                report,
+                                format!("M {rel}（整文件）"),
+                                rel,
+                            );
+                        }
+                    }
+                }
+                DiffModel::ModeOnly(w) => {
+                    if !w.selected || state.placeholder_selected {
+                        continue;
+                    }
+                    let (Some(hd), Some(rd)) = (home_data, repo_data) else {
+                        continue;
+                    };
+                    let (plan, report) = Self::build_plan(
+                        rel,
+                        ChangeKind::Modified,
+                        FileAction::Write(TargetData::Regular {
+                            content: rd.content.clone(),
+                            executable: hd.executable,
+                        }),
+                        Some(hd.fingerprint.clone()),
+                        Some(rd.fingerprint.clone()),
+                        true,
+                        Some((rel.as_str(), rd.content.as_slice(), false)),
+                    )?;
+                    push_with_report(&mut batch, plan, report, format!("M {rel}（仅权限）"), rel);
+                }
+                DiffModel::TwoWay { diff, selected } => {
+                    if state.placeholder_selected {
+                        continue;
+                    }
+                    let (Some(hd), Some(rd)) = (home_data, repo_data) else {
+                        continue;
+                    };
+                    let content = if let Some(over) = &state.custom_override {
+                        over.clone()
+                    } else if !selected.is_empty() {
+                        diff.apply(selected)
+                    } else {
+                        continue;
+                    };
+                    if content == rd.content {
+                        continue;
+                    }
+                    let (plan, report) = Self::build_plan(
+                        rel,
+                        ChangeKind::Modified,
+                        FileAction::Write(TargetData::Regular {
+                            content: content.clone(),
+                            executable: hd.executable,
+                        }),
+                        Some(hd.fingerprint.clone()),
+                        Some(rd.fingerprint.clone()),
+                        state.allow_secrets,
+                        Some((rel.as_str(), content.as_slice(), false)),
+                    )?;
+                    let summary = if state.custom_override.is_some() {
+                        format!("M {rel}（编辑器结果）")
+                    } else {
+                        format!("M {rel}（{} 个 hunk）", selected.len())
+                    };
+                    push_with_report(&mut batch, plan, report, summary, rel);
+                }
+                DiffModel::ThreeWay {
+                    diff,
+                    selected,
+                    resolutions,
+                } => {
+                    if state.placeholder_selected {
+                        continue;
+                    }
+                    let (Some(hd), Some(rd)) = (home_data, repo_data) else {
+                        continue;
+                    };
+                    let content = if let Some(over) = &state.custom_override {
+                        over.clone()
+                    } else {
+                        if selected.is_empty()
+                            && resolutions.is_empty()
+                            && diff.conflicts().next().is_none()
+                        {
+                            continue;
+                        }
+                        match diff.apply(selected, resolutions) {
+                            Ok(c) => c,
+                            Err(ThreeWayError::UnresolvedConflicts(ids)) => {
+                                return Err(format!(
+                                    "{rel} 还有未解决的冲突事件: {}",
+                                    ids.iter()
+                                        .map(|id| format!("#{id}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            Err(ThreeWayError::EventOverlap) => {
+                                return Err(format!("{rel} 的合并事件发生重叠（内部错误）"));
+                            }
+                        }
+                    };
+                    if content == rd.content {
+                        continue;
+                    }
+                    let (plan, report) = Self::build_plan(
+                        rel,
+                        ChangeKind::Modified,
+                        FileAction::Write(TargetData::Regular {
+                            content: content.clone(),
+                            executable: hd.executable,
+                        }),
+                        Some(hd.fingerprint.clone()),
+                        Some(rd.fingerprint.clone()),
+                        state.allow_secrets,
+                        Some((rel.as_str(), content.as_slice(), false)),
+                    )?;
+                    let summary = if state.custom_override.is_some() {
+                        format!("M {rel}（编辑器结果）")
+                    } else {
+                        format!(
+                            "M {rel}（选定 {} 个变更，冲突选择 {} 个）",
+                            selected.len(),
+                            resolutions.len()
+                        )
+                    };
+                    push_with_report(&mut batch, plan, report, summary, rel);
+                }
+            }
+        }
+
+        Ok(batch)
+    }
+}
+
+fn push_with_report(
+    batch: &mut ApplyBatch,
+    plan: PlannedChange,
+    report: CheckReport,
+    summary: String,
+    check_rel: &str,
+) {
+    let idx = batch.plans.len();
+    if !report.secrets.is_empty() && !plan.allow_secrets {
+        batch.unconfirmed_secret_indices.push(idx);
+        batch.warnings.push(format!(
+            "疑似敏感信息: {check_rel}（{} 条命中，将按确认结果纳入）",
+            report.secrets.len()
+        ));
+    }
+    if let Some(SyntaxOutcome::Skipped(msg)) = &report.syntax {
+        batch.warnings.push(format!("{check_rel}: {msg}"));
+    }
+    batch.plans.push(plan);
+    batch.summaries.push(summary);
+}
+
+fn render_three_way_editable(
+    diff: &ThreeWayDiff,
+    selected: &BTreeSet<usize>,
+    resolutions: &BTreeMap<usize, ConflictChoice>,
+) -> Vec<u8> {
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for event in &diff.events {
+        if event.base_start > cursor {
+            for line in &diff.base_lines[cursor..event.base_start] {
+                out.push_str(line);
+            }
+        }
+        match event.kind {
+            MergeEventKind::OursOnly => {
+                for line in &event.ours_lines {
+                    out.push_str(line);
+                }
+            }
+            MergeEventKind::TheirsChange => {
+                if selected.contains(&event.id) {
+                    for line in &event.theirs_lines {
+                        out.push_str(line);
+                    }
+                } else {
+                    for line in &event.base_lines {
+                        out.push_str(line);
+                    }
+                }
+            }
+            MergeEventKind::Conflict => match resolutions.get(&event.id).copied() {
+                Some(ConflictChoice::KeepOurs) => {
+                    for line in &event.ours_lines {
+                        out.push_str(line);
+                    }
+                }
+                Some(ConflictChoice::TakeTheirs) => {
+                    for line in &event.theirs_lines {
+                        out.push_str(line);
+                    }
+                }
+                None => {
+                    out.push_str("<<<<<<< 仓库侧\n");
+                    for line in &event.ours_lines {
+                        out.push_str(line);
+                    }
+                    out.push_str("=======\n");
+                    for line in &event.theirs_lines {
+                        out.push_str(line);
+                    }
+                    out.push_str(">>>>>>> home\n");
+                }
+            },
+        }
+        cursor = cursor.max(event.base_end);
+    }
+    if cursor < diff.base_lines.len() {
+        for line in &diff.base_lines[cursor..] {
+            out.push_str(line);
+        }
+    }
+    out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::scan;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::process::Command;
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn press(app: &mut App, c: char) {
+        let _ = app.handle_key(key(c));
+    }
+
+    fn press_tab(app: &mut App) {
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    }
+
+    fn setup(files: &[(&str, &str)], tracked: &[(&str, &str)]) -> (tempfile::TempDir, App) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["config", "user.email", "t@example.com"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["config", "user.name", "T"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for (rel, content) in tracked {
+            fs::create_dir_all(repo.join(rel).parent().unwrap()).unwrap();
+            fs::write(repo.join(rel), content).unwrap();
+        }
+        if !tracked.is_empty() {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["add", "-A"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["commit", "-q", "-m", "base"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        for (rel, content) in files {
+            fs::create_dir_all(home.join(rel).parent().unwrap()).unwrap();
+            fs::write(home.join(rel), content).unwrap();
+        }
+        let config = Config::parse("roots = [\".zshrc\", \".env\", \".config/foo\"]").unwrap();
+        let cfg = fs::read_to_string(repo.join(".dotsync.toml")).ok();
+        let _ = cfg;
+        fs::write(
+            repo.join(".dotsync.toml"),
+            "roots = [\".zshrc\", \".env\", \".config/foo\"]\n",
+        )
+        .unwrap();
+        let scan_result = scan(&home, &repo, &config).unwrap();
+        let app = App::new(
+            scan_result.home.clone(),
+            scan_result.repo.clone(),
+            config,
+            scan_result,
+        );
+        (tmp, app)
+    }
+
+    #[test]
+    fn added_file_selection_applies_and_stages() {
+        let (_tmp, mut app) = setup(&[(".config/foo/new.json", "{\"a\": 1}\n")], &[]);
+        assert_eq!(app.states.len(), 1);
+        assert!(matches!(app.states[0].model, DiffModel::Added(_)));
+        press(&mut app, ' ');
+        assert!(matches!(&app.states[0].model, DiffModel::Added(w) if w.selected));
+        press(&mut app, 's');
+        assert!(matches!(app.modal, Some(Modal::ConfirmApply(_))));
+        press(&mut app, 'y');
+        assert!(app.modal.is_none(), "status={}", app.status);
+        assert_eq!(
+            fs::read_to_string(app.repo.join(".config/foo/new.json")).unwrap(),
+            "{\"a\": 1}\n"
+        );
+        let staged = git::staged_paths(&app.repo).unwrap();
+        assert!(staged.contains(&".config/foo/new.json".to_string()));
+        // 重新扫描后已无候选
+        assert!(app.states.is_empty());
+    }
+
+    #[test]
+    fn two_way_hunk_selection_only_applies_selected_hunk() {
+        let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
+        let new = "a\nB\nc\nd\ne\nf\ng\nh\ni\nJ\n";
+        let (_tmp, mut app) = setup(&[(".zshrc", new)], &[(".zshrc", old)]);
+        assert!(matches!(app.states[0].model, DiffModel::TwoWay { .. }));
+        press_tab(&mut app); // 进入详情
+        press(&mut app, ' ');
+        let DiffModel::TwoWay { selected, .. } = &app.states[0].model else {
+            panic!("expected two-way");
+        };
+        assert_eq!(selected.len(), 1);
+        press(&mut app, 's');
+        let Some(Modal::ConfirmApply(batch)) = &app.modal else {
+            panic!("expected confirm modal, status={}", app.status);
+        };
+        assert_eq!(batch.plans.len(), 1);
+        press(&mut app, 'y');
+        let written = fs::read_to_string(app.repo.join(".zshrc")).unwrap();
+        assert_eq!(written, "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\n");
+    }
+
+    #[test]
+    fn secret_add_prompts_and_placeholder_does_not_include_real_file() {
+        let text = "TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n";
+        let (_tmp, mut app) = setup(&[(".env", text)], &[]);
+        assert!(!app.states[0].findings.is_empty());
+        assert!(app.states[0].placeholder.is_some());
+        press(&mut app, ' ');
+        assert!(matches!(app.modal, Some(Modal::SecretPrompt { .. })));
+        assert!(matches!(
+            &app.states[0].model,
+            DiffModel::Added(w) if !w.selected
+        ));
+        press(&mut app, 'p');
+        assert!(app.states[0].placeholder_selected);
+        press(&mut app, 's');
+        let Some(Modal::ConfirmApply(batch)) = &app.modal else {
+            panic!("expected confirm modal");
+        };
+        assert_eq!(batch.plans.len(), 1);
+        assert_eq!(batch.plans[0].rel, ".env.example");
+        press(&mut app, 'y');
+        assert!(
+            !app.repo.join(".env").exists(),
+            "real secret must not be written"
+        );
+        let ph = fs::read_to_string(app.repo.join(".env.example")).unwrap();
+        assert!(!ph.contains("ghp_"));
+        assert!(ph.contains("REPLACE_ME"));
+    }
+
+    #[test]
+    fn three_way_conflict_requires_resolution() {
+        let base = "a\nb\nc\n";
+        let ours = "a\nOURS\nc\n";
+        let theirs = "a\nTHEIRS\nc\n";
+        let (_tmp, app) = setup(&[(".zshrc", theirs)], &[(".zshrc", base)]);
+        // 让仓库工作区相对 HEAD 也有改动，触发三路合并。
+        fs::write(app.repo.join(".zshrc"), ours).unwrap();
+        let config = app.config.clone();
+        let scan_result = scan(&app.home, &app.repo, &config).unwrap();
+        let mut app = App::new(
+            scan_result.home.clone(),
+            scan_result.repo.clone(),
+            config,
+            scan_result,
+        );
+        assert!(
+            matches!(&app.states[0].model, DiffModel::ThreeWay { diff, .. } if diff.conflicts().count() == 1)
+        );
+        press(&mut app, 's');
+        assert!(
+            matches!(app.modal, Some(Modal::Message { .. })),
+            "unresolved conflict must block apply"
+        );
+        // 关闭错误弹窗，进入详情，用 t 采用 home 侧
+        press(&mut app, 'x');
+        press_tab(&mut app);
+        press(&mut app, 't');
+        press(&mut app, 's');
+        assert!(
+            matches!(app.modal, Some(Modal::ConfirmApply(_))),
+            "status={}",
+            app.status
+        );
+        press(&mut app, 'y');
+        assert_eq!(fs::read_to_string(app.repo.join(".zshrc")).unwrap(), theirs);
+    }
+}
