@@ -63,6 +63,48 @@ pub enum BlockRef {
     Event(usize),
 }
 
+#[derive(Clone, Debug)]
+pub enum ListRow {
+    Dir {
+        rel: String,
+        name: String,
+        depth: usize,
+        expanded: bool,
+        /// 该目录下所有候选（按当前筛选，不受折叠影响）的状态索引。
+        descendants: Vec<usize>,
+    },
+    File {
+        state_idx: usize,
+        rel: String,
+        name: String,
+        depth: usize,
+    },
+}
+
+#[derive(Default)]
+struct DirNode {
+    dirs: BTreeMap<String, DirNode>,
+    files: Vec<(String, usize)>,
+}
+
+fn insert_tree(node: &mut DirNode, parts: &[&str], idx: usize) {
+    if parts.len() == 1 {
+        node.files.push((parts[0].to_string(), idx));
+        return;
+    }
+    let child = node.dirs.entry(parts[0].to_string()).or_default();
+    insert_tree(child, &parts[1..], idx);
+}
+
+fn collect_descendants(node: &DirNode, out: &mut Vec<usize>) {
+    for child in node.dirs.values() {
+        collect_descendants(child, out);
+    }
+    for (_, idx) in &node.files {
+        out.push(*idx);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WholeState {
     pub selected: bool,
@@ -99,6 +141,25 @@ pub struct CandidateState {
 }
 
 impl CandidateState {
+    /// 当前文件是否有任何选择（含占位符、编辑器结果、hunk / 冲突取舍）。
+    pub fn has_selection(&self) -> bool {
+        if self.placeholder_selected || self.custom_override.is_some() {
+            return true;
+        }
+        match &self.model {
+            DiffModel::Added(w)
+            | DiffModel::Deleted(w)
+            | DiffModel::ModifiedWhole(w)
+            | DiffModel::ModeOnly(w) => w.selected,
+            DiffModel::TwoWay { selected, .. } => !selected.is_empty(),
+            DiffModel::ThreeWay {
+                selected,
+                resolutions,
+                ..
+            } => !selected.is_empty() || !resolutions.is_empty(),
+        }
+    }
+
     pub fn blocks(&self) -> Vec<BlockRef> {
         match &self.model {
             DiffModel::Added(_)
@@ -181,6 +242,8 @@ pub struct App {
     pub states: Vec<CandidateState>,
     pub skipped: Vec<String>,
     pub filter: Filter,
+    /// 被折叠的目录（home 相对路径）。
+    pub collapsed: BTreeSet<String>,
     pub list_cursor: usize,
     pub focus: Focus,
     pub detail_cursor: usize,
@@ -348,12 +411,13 @@ impl App {
             states,
             skipped: scan_result.skipped,
             filter: Filter::All,
+            collapsed: BTreeSet::new(),
             list_cursor: 0,
             focus: Focus::List,
             detail_cursor: 0,
             detail_scroll: 0,
             modal: None,
-            status: "Space 切换/进入，Tab 切换焦点，a 全选，n 清空，s 应用并暂存，q 退出"
+            status: "j/k 移动，h/l 折叠/展开，Space 切换/目录全选，Enter 展开/详情，s 应用并暂存，q 退出"
                 .to_string(),
         }
     }
@@ -384,9 +448,68 @@ impl App {
             .collect()
     }
 
-    pub fn current_state_idx(&self) -> Option<usize> {
+    fn flatten_node(&self, node: &DirNode, prefix: &str, depth: usize, rows: &mut Vec<ListRow>) {
+        for (name, child) in &node.dirs {
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let mut descendants = Vec::new();
+            collect_descendants(child, &mut descendants);
+            let expanded = !self.collapsed.contains(&rel);
+            rows.push(ListRow::Dir {
+                rel: rel.clone(),
+                name: name.clone(),
+                depth,
+                expanded,
+                descendants,
+            });
+            if expanded {
+                self.flatten_node(child, &rel, depth + 1, rows);
+            }
+        }
+        for (name, state_idx) in &node.files {
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            rows.push(ListRow::File {
+                state_idx: *state_idx,
+                rel,
+                name: name.clone(),
+                depth,
+            });
+        }
+    }
+
+    /// 按当前筛选和折叠状态生成可见的目录 / 文件树行。
+    pub fn list_rows(&self) -> Vec<ListRow> {
         let visible = self.visible_indices();
-        visible.get(self.list_cursor).copied()
+        if visible.is_empty() {
+            return Vec::new();
+        }
+        let mut root = DirNode::default();
+        for idx in visible {
+            let rel = &self.states[idx].candidate.rel;
+            let parts: Vec<&str> = rel.split('/').collect();
+            insert_tree(&mut root, &parts, idx);
+        }
+        let mut rows = Vec::new();
+        self.flatten_node(&root, "", 0, &mut rows);
+        rows
+    }
+
+    pub fn current_row(&self) -> Option<ListRow> {
+        self.list_rows().into_iter().nth(self.list_cursor)
+    }
+
+    pub fn current_state_idx(&self) -> Option<usize> {
+        match self.current_row()? {
+            ListRow::File { state_idx, .. } => Some(state_idx),
+            ListRow::Dir { .. } => None,
+        }
     }
 
     pub fn current_state(&self) -> Option<&CandidateState> {
@@ -394,11 +517,150 @@ impl App {
     }
 
     fn clamp_cursor(&mut self) {
-        let len = self.visible_indices().len();
+        let len = self.list_rows().len();
         if len == 0 {
             self.list_cursor = 0;
         } else if self.list_cursor >= len {
             self.list_cursor = len - 1;
+        }
+    }
+
+    fn set_dir_expanded(&mut self, rel: &str, expanded: bool) {
+        if expanded {
+            self.collapsed.remove(rel);
+        } else {
+            self.collapsed.insert(rel.to_string());
+        }
+    }
+
+    fn jump_to_parent_dir(&mut self, rel: &str) {
+        let Some((parent, _)) = rel.rsplit_once('/') else {
+            return;
+        };
+        let rows = self.list_rows();
+        if let Some(pos) = rows
+            .iter()
+            .position(|row| matches!(row, ListRow::Dir { rel, .. } if rel == parent))
+        {
+            self.list_cursor = pos;
+            self.detail_cursor = 0;
+            self.detail_scroll = 0;
+        }
+    }
+
+    fn tree_right(&mut self) {
+        if self.focus != Focus::List {
+            return;
+        }
+        if let Some(ListRow::Dir { rel, expanded, .. }) = self.current_row()
+            && !expanded
+        {
+            self.set_dir_expanded(&rel, true);
+            self.clamp_cursor();
+        }
+    }
+
+    fn tree_left(&mut self) {
+        if self.focus != Focus::List {
+            return;
+        }
+        match self.current_row() {
+            Some(ListRow::Dir {
+                rel,
+                expanded: true,
+                ..
+            }) => {
+                self.set_dir_expanded(&rel, false);
+                self.clamp_cursor();
+            }
+            Some(ListRow::Dir { rel, .. }) => self.jump_to_parent_dir(&rel),
+            Some(ListRow::File { rel, .. }) => self.jump_to_parent_dir(&rel),
+            None => {}
+        }
+    }
+
+    fn select_all_state_force(&mut self, state_idx: usize) {
+        let Some(state) = self.states.get_mut(state_idx) else {
+            return;
+        };
+        if state.placeholder_selected {
+            // 已经选择用占位符跳过真实文件，保持原选择。
+            return;
+        }
+        state.custom_override = None;
+        state.placeholder_selected = false;
+        match &mut state.model {
+            DiffModel::Added(w)
+            | DiffModel::Deleted(w)
+            | DiffModel::ModifiedWhole(w)
+            | DiffModel::ModeOnly(w) => w.selected = true,
+            DiffModel::TwoWay { diff, selected } => {
+                selected.clear();
+                selected.extend(diff.hunks.iter().map(|h| h.id));
+            }
+            DiffModel::ThreeWay { diff, selected, .. } => {
+                selected.clear();
+                selected.extend(diff.selectable().map(|e| e.id));
+            }
+        }
+    }
+
+    fn select_all_directory(&mut self, descendants: &[usize]) {
+        let mut skipped = 0usize;
+        let mut selected = 0usize;
+        for &idx in descendants {
+            let state = &self.states[idx];
+            if state.placeholder_selected {
+                selected += 1;
+                continue;
+            }
+            if state.is_flagged() && !state.secret_ack {
+                skipped += 1;
+                continue;
+            }
+            self.select_all_state_force(idx);
+            selected += 1;
+        }
+        self.status = if skipped > 0 {
+            format!("已选择 {selected} 个文件；跳过 {skipped} 个未确认的疑似敏感文件（请逐个确认）")
+        } else {
+            format!("已选择目录下的 {selected} 个文件")
+        };
+    }
+
+    fn clear_directory(&mut self, descendants: &[usize]) {
+        for &idx in descendants {
+            Self::clear_state_selection(&mut self.states[idx]);
+        }
+        self.status = format!("已清空目录下 {} 个文件的选择", descendants.len());
+    }
+
+    fn toggle_directory_selection(&mut self) {
+        let Some(ListRow::Dir { descendants, .. }) = self.current_row() else {
+            return;
+        };
+        let selectable: Vec<usize> = descendants
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let s = &self.states[idx];
+                s.placeholder_selected || !(s.is_flagged() && !s.secret_ack)
+            })
+            .collect();
+        if selectable.is_empty() {
+            self.status = "目录下都是未确认的疑似敏感文件，请逐个文件确认".to_string();
+            return;
+        }
+        let all_selected = selectable
+            .iter()
+            .all(|&idx| self.states[idx].has_selection());
+        if all_selected {
+            for &idx in &descendants {
+                Self::clear_state_selection(&mut self.states[idx]);
+            }
+            self.status = format!("已取消目录下 {} 个文件的选择", descendants.len());
+        } else {
+            self.select_all_directory(&descendants);
         }
     }
 
@@ -787,10 +1049,23 @@ impl App {
                 self.detail_scroll = 0;
                 self.clamp_detail_cursor();
             }
-            KeyCode::Enter if self.focus == Focus::List => {
-                self.focus = Focus::Detail;
-                self.detail_scroll = 0;
-                self.clamp_detail_cursor();
+            KeyCode::Enter if self.focus == Focus::List => match self.current_row() {
+                Some(ListRow::Dir { rel, expanded, .. }) => {
+                    self.set_dir_expanded(&rel, !expanded);
+                    self.clamp_cursor();
+                }
+                Some(ListRow::File { .. }) => {
+                    self.focus = Focus::Detail;
+                    self.detail_scroll = 0;
+                    self.clamp_detail_cursor();
+                }
+                None => {}
+            },
+            KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::List => {
+                self.tree_left();
+            }
+            KeyCode::Right | KeyCode::Char('l') if self.focus == Focus::List => {
+                self.tree_right();
             }
             KeyCode::Esc if self.focus == Focus::Detail => {
                 self.focus = Focus::List;
@@ -815,7 +1090,7 @@ impl App {
             },
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
                 Focus::List => {
-                    let len = self.visible_indices().len();
+                    let len = self.list_rows().len();
                     if self.list_cursor + 1 < len {
                         self.list_cursor += 1;
                     }
@@ -832,7 +1107,9 @@ impl App {
             },
             KeyCode::Char(' ') => match self.focus {
                 Focus::List => {
-                    if let Some(idx) = self.current_state_idx() {
+                    if matches!(self.current_row(), Some(ListRow::Dir { .. })) {
+                        self.toggle_directory_selection();
+                    } else if let Some(idx) = self.current_state_idx() {
                         let is_whole = self.states[idx].blocks() == vec![BlockRef::Whole];
                         if is_whole {
                             self.toggle_block(idx, 0, false);
@@ -847,16 +1124,22 @@ impl App {
                 Focus::Detail => {
                     if let Some(idx) = self.current_state_idx() {
                         self.toggle_block(idx, self.detail_cursor, false);
+                    } else if matches!(self.current_row(), Some(ListRow::Dir { .. })) {
+                        self.toggle_directory_selection();
                     }
                 }
             },
             KeyCode::Char('a') => {
-                if let Some(idx) = self.current_state_idx() {
+                if let Some(ListRow::Dir { descendants, .. }) = self.current_row() {
+                    self.select_all_directory(&descendants);
+                } else if let Some(idx) = self.current_state_idx() {
                     self.select_all(idx, false);
                 }
             }
             KeyCode::Char('n') => {
-                if let Some(idx) = self.current_state_idx() {
+                if let Some(ListRow::Dir { descendants, .. }) = self.current_row() {
+                    self.clear_directory(&descendants);
+                } else if let Some(idx) = self.current_state_idx() {
                     Self::clear_state_selection(&mut self.states[idx]);
                     self.status = "已清空当前文件的选择".to_string();
                 }
@@ -919,6 +1202,8 @@ impl App {
                     } else {
                         self.status = "当前文件没有疑似敏感信息".to_string();
                     }
+                } else {
+                    self.status = "请选择一个具体文件（目录不能生成占位符）".to_string();
                 }
             }
             KeyCode::Char('s') => match self.build_batch() {
@@ -1505,6 +1790,16 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        // 测试仓库不继承机器上的全局 core.hooksPath。
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["config", "core.hooksPath", ".git/no-hooks"])
+                .status()
+                .unwrap()
+                .success()
+        );
         for (rel, content) in tracked {
             fs::create_dir_all(repo.join(rel).parent().unwrap()).unwrap();
             fs::write(repo.join(rel), content).unwrap();
@@ -1660,5 +1955,83 @@ mod tests {
         );
         press(&mut app, 'y');
         assert_eq!(fs::read_to_string(app.repo.join(".zshrc")).unwrap(), theirs);
+    }
+
+    #[test]
+    fn list_rows_builds_collapsible_directory_tree() {
+        let (_tmp, mut app) = setup(
+            &[
+                (".zshrc", "alias a=b\n"),
+                (".config/foo/a.json", "{\"a\": 1}\n"),
+                (".config/foo/sub/b.json", "{\"b\": 2}\n"),
+            ],
+            &[],
+        );
+        let rows = app.list_rows();
+        // 顶层目录在前，根文件在后
+        assert!(
+            matches!(&rows[0], ListRow::Dir { rel, depth: 0, expanded: true, descendants, .. } if rel == ".config" && descendants.len() == 2)
+        );
+        assert!(matches!(&rows[1], ListRow::Dir { rel, depth: 1, .. } if rel == ".config/foo"));
+        assert!(matches!(&rows[2], ListRow::Dir { rel, depth: 2, .. } if rel == ".config/foo/sub"));
+        assert!(
+            matches!(&rows[3], ListRow::File { rel, depth: 3, .. } if rel == ".config/foo/sub/b.json")
+        );
+        assert!(
+            matches!(&rows[4], ListRow::File { rel, depth: 2, .. } if rel == ".config/foo/a.json")
+        );
+        assert!(matches!(&rows[5], ListRow::File { rel, depth: 0, .. } if rel == ".zshrc"));
+
+        // 第一条是 .config 目录；h 折叠
+        press(&mut app, 'h');
+        let rows = app.list_rows();
+        assert!(matches!(&rows[0], ListRow::Dir { rel, expanded: false, .. } if rel == ".config"));
+        assert!(matches!(&rows[1], ListRow::File { rel, .. } if rel == ".zshrc"));
+        // l 展开
+        press(&mut app, 'l');
+        assert_eq!(app.list_rows().len(), 6);
+        // 移到 .zshrc 文件，h 回到父目录不存在则不动
+        for _ in 0..5 {
+            press(&mut app, 'j');
+        }
+        press(&mut app, 'h');
+        let rows = app.list_rows();
+        assert!(matches!(&rows[app.list_cursor], ListRow::File { rel, .. } if rel == ".zshrc"));
+    }
+
+    #[test]
+    fn directory_selection_selects_all_but_unconfirmed_secret_files() {
+        let secret = "token = ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n";
+        let (_tmp, mut app) = setup(
+            &[
+                (".config/foo/a.json", "{\"a\": 1}\n"),
+                (".config/foo/secret.txt", secret),
+            ],
+            &[],
+        );
+        let rows = app.list_rows();
+        assert_eq!(rows.len(), 4); // .config 目录 + .config/foo 目录 + 2 个文件
+        let dir_row = rows
+            .iter()
+            .position(|row| matches!(row, ListRow::Dir { rel, depth: 0, .. } if rel == ".config"))
+            .unwrap();
+        app.list_cursor = dir_row;
+        press(&mut app, ' ');
+        let selected = app.states.iter().filter(|s| s.has_selection()).count();
+        assert_eq!(selected, 1, "secret file must stay unselected");
+        assert!(app.status.contains("跳过 1"));
+        assert!(
+            app.states
+                .iter()
+                .any(|s| s.candidate.rel.ends_with("secret.txt") && !s.has_selection())
+        );
+        // 再按 Space：已选的可选文件全部取消
+        press(&mut app, ' ');
+        assert_eq!(app.states.iter().filter(|s| s.has_selection()).count(), 0);
+        // a 全选当前目录（仅非敏感），n 清空
+        press(&mut app, 'a');
+        assert_eq!(app.states.iter().filter(|s| s.has_selection()).count(), 1);
+        press(&mut app, 'n');
+        assert_eq!(app.states.iter().filter(|s| s.has_selection()).count(), 0);
     }
 }

@@ -249,6 +249,12 @@ mod tests {
             .args(["config", "user.name", "Test"])
             .status()
             .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["config", "core.hooksPath", ".git/no-hooks"])
+            .status()
+            .unwrap();
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::app::{App, BlockRef, DiffModel, Filter, Focus, Modal};
+use super::app::{App, BlockRef, DiffModel, Filter, Focus, ListRow, Modal};
 use crate::diff::{ConflictChoice, LineTag, MergeEventKind};
 use crate::scan::{EntryData, EntryKind};
 use ratatui::Frame;
@@ -402,36 +402,85 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
 }
 
 fn render_list(frame: &mut Frame, app: &App, area: Rect) {
-    let visible = app.visible_indices();
+    let rows = app.list_rows();
     let inner_height = area.height.saturating_sub(2) as usize;
-    let start = if visible.is_empty() || inner_height == 0 {
+    let start = if rows.is_empty() || inner_height == 0 {
         0
     } else {
-        let cursor = app.list_cursor.min(visible.len().saturating_sub(1));
+        let cursor = app.list_cursor.min(rows.len().saturating_sub(1));
         (cursor + 1).saturating_sub(inner_height)
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if visible.is_empty() {
+    if rows.is_empty() {
         lines.push(Line::from("没有待处理的差异"));
     }
-    for (pos, &idx) in visible.iter().enumerate().skip(start).take(inner_height) {
-        let state = &app.states[idx];
+    for (pos, row) in rows.iter().enumerate().skip(start).take(inner_height) {
         let is_current = app.focus == Focus::List && pos == app.list_cursor;
-        let marker = selection_marker(state);
-        let secret = if state.is_flagged() && !state.secret_ack {
-            "!"
-        } else {
-            " "
+        let (text, has_selection, is_dir) = match row {
+            ListRow::Dir {
+                name,
+                depth,
+                expanded,
+                descendants,
+                ..
+            } => {
+                let total = descendants.len();
+                let selected = descendants
+                    .iter()
+                    .filter(|&&idx| app.states[idx].has_selection())
+                    .count();
+                let marker = if selected == 0 {
+                    "[ ]"
+                } else if selected == total {
+                    "[x]"
+                } else {
+                    "[~]"
+                };
+                let arrow = if *expanded { "▾" } else { "▸" };
+                let indent = "  ".repeat(*depth);
+                let counter = if selected == 0 {
+                    format!("({total})")
+                } else {
+                    format!("({selected}/{total})")
+                };
+                (
+                    format!("{indent}{arrow} {marker} {name}/ {counter}"),
+                    selected > 0,
+                    true,
+                )
+            }
+            ListRow::File {
+                state_idx,
+                name,
+                depth,
+                ..
+            } => {
+                let state = &app.states[*state_idx];
+                let marker = selection_marker(state);
+                let secret = if state.is_flagged() && !state.secret_ack {
+                    "!"
+                } else {
+                    " "
+                };
+                let indent = "  ".repeat(*depth);
+                (
+                    format!(
+                        "{indent}{marker} {}{} {name}",
+                        state.candidate.kind.short(),
+                        secret
+                    ),
+                    marker != "[ ]",
+                    false,
+                )
+            }
         };
-        let text = format!(
-            "{marker} {}{} {}",
-            state.candidate.kind.short(),
-            secret,
-            state.candidate.rel
-        );
         let style = if is_current {
             cursor_style()
-        } else if marker != "[ ]" {
+        } else if is_dir {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if has_selection {
             selected_style()
         } else {
             plain_style()
@@ -440,7 +489,7 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     }
     let title = format!(
         " 候选 {} [{}]{} ",
-        visible.len(),
+        app.visible_indices().len(),
         app.filter.label(),
         if app.filter != Filter::All {
             "（f 切换）"
@@ -453,7 +502,77 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
+fn render_directory_detail(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    rel: &str,
+    expanded: bool,
+    descendants: &[usize],
+) {
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut deleted = 0usize;
+    let mut selected = 0usize;
+    let mut flagged = 0usize;
+    for &idx in descendants {
+        let state = &app.states[idx];
+        match state.candidate.kind {
+            crate::scan::ChangeKind::Added => added += 1,
+            crate::scan::ChangeKind::Modified => modified += 1,
+            crate::scan::ChangeKind::Deleted => deleted += 1,
+        }
+        if state.has_selection() {
+            selected += 1;
+        }
+        if state.is_flagged() && !state.secret_ack {
+            flagged += 1;
+        }
+    }
+    let total = descendants.len();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("目录 {rel}/"),
+        bold_style(),
+    )));
+    lines.push(Line::from(if expanded {
+        "状态: 展开".to_string()
+    } else {
+        "状态: 折叠".to_string()
+    }));
+    lines.push(Line::from(format!(
+        "文件: {total} 个（新增 {added} / 修改 {modified} / 删除 {deleted}）"
+    )));
+    lines.push(Line::from(format!("已选: {selected}/{total}")));
+    if flagged > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("! 未确认的疑似敏感文件: {flagged}（目录全选会跳过它们）"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(
+        "Space  全选 / 取消此目录（跳过未确认的敏感文件）",
+    ));
+    lines.push(Line::from("a      全选非敏感文件      n  清空此目录"));
+    lines.push(Line::from("l / Enter  展开    h  折叠或回到父目录"));
+    lines.push(Line::from("Tab / Esc  返回列表"));
+    let paragraph =
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" 目录详情 "));
+    frame.render_widget(paragraph, area);
+}
+
 fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(ListRow::Dir {
+        rel,
+        expanded,
+        descendants,
+        ..
+    }) = app.current_row()
+    {
+        render_directory_detail(frame, app, area, &rel, expanded, &descendants);
+        return;
+    }
     let Some(state) = app.current_state() else {
         let p = Paragraph::new("没有候选文件")
             .block(Block::default().borders(Borders::ALL).title(" 详情 "));
@@ -618,11 +737,13 @@ pub fn render(frame: &mut Frame, app: &App) {
         ])
         .split(area);
 
+    let selected = app.states.iter().filter(|s| s.has_selection()).count();
     let header_text = format!(
-        "dotsync  仓库: {}  home: {}  候选: {}  跳过: {}",
+        "dotsync  仓库: {}  home: {}  候选: {}  已选: {}  跳过: {}",
         app.repo.display(),
         app.home.display(),
         app.states.len(),
+        selected,
         app.skipped.len()
     );
     frame.render_widget(Paragraph::new(header_text).style(bold_style()), chunks[0]);
@@ -636,7 +757,7 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let hints = match app.focus {
         Focus::List => {
-            "j/k 移动  Tab/Enter 进详情  Space 整文件开关/进详情  a 全选  n 清空  f 筛选  p 占位符  s 应用  q 退出"
+            "j/k 移动  h/l 折叠/展开  Space 切换/目录全选  Enter 展开/详情  a 全选  n 清空  f 筛选  s 应用  q 退出"
         }
         Focus::Detail => {
             "j/k 选块  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  Ctrl-d/u 滚动  Tab 返回列表  s 应用  q 退出"

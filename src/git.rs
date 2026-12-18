@@ -40,18 +40,38 @@ pub fn discover_repo(cwd: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(&path).with_context(|| format!("无法解析仓库路径 {}", path.display()))
 }
 
+/// 仓库自己的 hooks 目录（`<git-common-dir>/hooks`），不受 core.hooksPath 影响。
 pub fn hooks_dir(repo: &Path) -> Result<PathBuf> {
-    let out = git_text(repo, &["rev-parse", "--git-path", "hooks"])?;
+    let out = git_text(repo, &["rev-parse", "--git-common-dir"])?;
     if !out.status.success() {
         bail!(
-            "无法定位 git hooks 目录: {}",
+            "无法定位 git 公共目录: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let raw = String::from_utf8(out.stdout).context("git 输出了非 UTF-8 的 hooks 路径")?;
+    let raw = String::from_utf8(out.stdout).context("git 输出了非 UTF-8 的 git 目录路径")?;
     let p = PathBuf::from(raw.trim());
     let p = if p.is_absolute() { p } else { repo.join(p) };
-    Ok(p)
+    Ok(p.join("hooks"))
+}
+
+/// 读取 git 配置项（含 local / global / system）；不存在时返回 None。
+pub fn config_get(repo: &Path, key: &str) -> Result<Option<String>> {
+    let out = git_text(repo, &["config", "--get", key])?;
+    match out.status.code() {
+        Some(0) => {
+            let mut value = String::from_utf8(out.stdout).context("git 配置输出不是有效 UTF-8")?;
+            while value.ends_with(['\n', '\r']) {
+                value.pop();
+            }
+            Ok(Some(value))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git config --get {key} 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 pub fn has_head(repo: &Path) -> Result<bool> {
@@ -256,4 +276,56 @@ pub fn stage_paths(repo: &Path, rels: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn git_global_output(args: &[&str]) -> Result<Output> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .context("无法执行 git --global，请确认它在 PATH 中")
+}
+
+/// 读取 git 全局配置。键不存在时返回 Ok(None)。
+pub fn global_config_get(key: &str) -> Result<Option<String>> {
+    let out = git_global_output(&["config", "--global", "--get", key])?;
+    match out.status.code() {
+        Some(0) => {
+            let mut value =
+                String::from_utf8(out.stdout).context("git 全局配置输出不是有效 UTF-8")?;
+            while value.ends_with(['\n', '\r']) {
+                value.pop();
+            }
+            Ok(Some(value))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git config --global --get {key} 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// 写入 git 全局配置（例如 core.hooksPath）。
+pub fn global_config_set(key: &str, value: &OsStr) -> Result<()> {
+    let mut args: Vec<&OsStr> = vec![
+        OsStr::new("config"),
+        OsStr::new("--global"),
+        OsStr::new(key),
+    ];
+    args.push(value);
+    let out = git_output_raw(&args)?;
+    if !out.status.success() {
+        bail!(
+            "git config --global {key} 失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn git_output_raw(args: &[&OsStr]) -> Result<Output> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .context("无法执行 git，请确认它在 PATH 中")
 }
