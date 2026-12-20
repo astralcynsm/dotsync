@@ -146,7 +146,7 @@ cat .dotsync.toml
 dotsync hook install
 
 # 3. 打开 TUI
-dotsync --repo ~/dotfiles-fedora --home ~
+dotsync --repo <文件夹目录> --home ~
 ```
 
 也可以把当前目录切到仓库里直接运行 `dotsync`，它会用 `git rev-parse --show-toplevel` 找仓库根。
