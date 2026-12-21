@@ -35,6 +35,8 @@ struct Cli {
 enum Command {
     /// 打开交互式 TUI（默认命令）
     Tui,
+    /// 交互选择要同步的文件/目录，并写入仓库根的 .dotsync.toml
+    Config,
     /// 检查暂存区内容；不弹 TUI
     Check {
         /// 检查暂存区（git index）里的内容
@@ -109,6 +111,26 @@ fn run(mut cli: Cli) -> Result<ExitCode> {
             let home = resolve_home(&cli)?;
             tui::run(repo, home)?;
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Config => {
+            let repo = resolve_repo(&cli)?;
+            let home = resolve_home(&cli)?;
+            let config_path = repo.join(config::CONFIG_FILE);
+            let existing = if config_path.exists() {
+                Some(config::Config::load(&repo)?)
+            } else {
+                None
+            };
+            match tui::config_picker::run_config_picker(repo, home, existing)? {
+                Some(_) => {
+                    println!("已写入 {}", config_path.display());
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => {
+                    println!("未修改配置");
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
         }
         Command::Check { staged } => {
             if !staged {

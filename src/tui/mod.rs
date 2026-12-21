@@ -1,4 +1,5 @@
 pub mod app;
+pub mod config_picker;
 pub mod view;
 
 use crate::config::Config;
@@ -21,7 +22,18 @@ pub fn run(repo: PathBuf, home: PathBuf) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         anyhow::bail!("dotsync TUI 需要在终端中运行");
     }
-    let config = Config::load(&repo)?;
+    let config_path = repo.join(crate::config::CONFIG_FILE);
+    let config = if config_path.exists() {
+        Config::load(&repo)?
+    } else {
+        match config_picker::run_config_picker(repo.clone(), home.clone(), None)? {
+            Some(config) => config,
+            None => {
+                println!("未创建 {}，已退出", config_path.display());
+                return Ok(());
+            }
+        }
+    };
     let scan_result = scan(&home, &repo, &config)?;
     let home = scan_result.home.clone();
     let repo = scan_result.repo.clone();
