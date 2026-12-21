@@ -8,6 +8,7 @@ use crate::placeholder::{Placeholder, build_placeholder};
 use crate::scan::{Candidate, ChangeKind, EntryData, EntryKind, ScanResult, scan};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -208,6 +209,12 @@ pub struct ApplyBatch {
 }
 
 #[derive(Clone, Debug)]
+pub struct BatchFailure {
+    pub state_idx: usize,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum Modal {
     Message {
         title: String,
@@ -220,6 +227,11 @@ pub enum Modal {
         pending: Option<PendingAction>,
     },
     ConfirmApply(ApplyBatch),
+    BatchError {
+        state_idx: usize,
+        message: String,
+        editor_available: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -242,12 +254,20 @@ pub struct App {
     pub states: Vec<CandidateState>,
     pub skipped: Vec<String>,
     pub filter: Filter,
-    /// 被折叠的目录（home 相对路径）。
-    pub collapsed: BTreeSet<String>,
+    /// 手动展开的目录（home 相对路径）；默认全部折叠。
+    pub expanded: BTreeSet<String>,
+    /// 路径搜索关键字（大小写不敏感的子串匹配）。
+    pub search: String,
+    /// 是否正在输入搜索关键字。
+    pub search_editing: bool,
     pub list_cursor: usize,
+    /// 列表视口顶部行号；由渲染时的平滑滚动更新。
+    pub list_scroll: Cell<usize>,
     pub focus: Focus,
     pub detail_cursor: usize,
     pub detail_scroll: usize,
+    /// 详情正文允许的最大滚动偏移（渲染时计算并写入）。
+    pub detail_scroll_cap: Cell<usize>,
     pub modal: Option<Modal>,
     pub status: String,
 }
@@ -411,11 +431,15 @@ impl App {
             states,
             skipped: scan_result.skipped,
             filter: Filter::All,
-            collapsed: BTreeSet::new(),
+            expanded: BTreeSet::new(),
+            search: String::new(),
+            search_editing: false,
             list_cursor: 0,
+            list_scroll: Cell::new(0),
             focus: Focus::List,
             detail_cursor: 0,
             detail_scroll: 0,
+            detail_scroll_cap: Cell::new(0),
             modal: None,
             status: "j/k 移动，h/l 折叠/展开，Space 切换/目录全选，Enter 展开/详情，s 应用并暂存，q 退出"
                 .to_string(),
@@ -432,18 +456,26 @@ impl App {
             .map(|c| build_state(c, &home, &repo))
             .collect();
         self.skipped = result.skipped;
+        self.search.clear();
+        self.search_editing = false;
         self.list_cursor = 0;
+        self.list_scroll.set(0);
         self.detail_cursor = 0;
         self.detail_scroll = 0;
+        self.detail_scroll_cap.set(0);
         self.focus = Focus::List;
         Ok(())
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
+        let needle = self.search.to_lowercase();
         self.states
             .iter()
             .enumerate()
-            .filter(|(_, s)| self.filter.matches(s.candidate.kind))
+            .filter(|(_, s)| {
+                self.filter.matches(s.candidate.kind)
+                    && (needle.is_empty() || s.candidate.rel.to_lowercase().contains(&needle))
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -457,7 +489,7 @@ impl App {
             };
             let mut descendants = Vec::new();
             collect_descendants(child, &mut descendants);
-            let expanded = !self.collapsed.contains(&rel);
+            let expanded = !self.search.is_empty() || self.expanded.contains(&rel);
             rows.push(ListRow::Dir {
                 rel: rel.clone(),
                 name: name.clone(),
@@ -527,9 +559,9 @@ impl App {
 
     fn set_dir_expanded(&mut self, rel: &str, expanded: bool) {
         if expanded {
-            self.collapsed.remove(rel);
+            self.expanded.insert(rel.to_string());
         } else {
-            self.collapsed.insert(rel.to_string());
+            self.expanded.remove(rel);
         }
     }
 
@@ -577,6 +609,41 @@ impl App {
             Some(ListRow::File { rel, .. }) => self.jump_to_parent_dir(&rel),
             None => {}
         }
+    }
+
+    /// 把光标和详情跳到指定候选：切回全部筛选、清空搜索、展开祖先目录。
+    fn jump_to_state(&mut self, state_idx: usize) {
+        let Some(state) = self.states.get(state_idx) else {
+            return;
+        };
+        if !self.filter.matches(state.candidate.kind) {
+            self.filter = Filter::All;
+        }
+        self.search.clear();
+        self.search_editing = false;
+        let rel = state.candidate.rel.clone();
+        let parts: Vec<&str> = rel.split('/').collect();
+        let mut prefix = String::new();
+        for comp in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(comp);
+            self.expanded.insert(prefix.clone());
+        }
+        let rows = self.list_rows();
+        if let Some(pos) = rows
+            .iter()
+            .position(|row| matches!(row, ListRow::File { state_idx: si, .. } if *si == state_idx))
+        {
+            self.list_cursor = pos;
+        }
+        self.list_scroll.set(0);
+        self.detail_cursor = 0;
+        self.detail_scroll = 0;
+        self.focus = Focus::Detail;
+        self.clamp_detail_cursor();
+        self.status = format!("已跳到 {rel}");
     }
 
     fn select_all_state_force(&mut self, state_idx: usize) {
@@ -946,14 +1013,28 @@ impl App {
         }
     }
 
-    fn handle_modal_key(&mut self, key: KeyEvent) {
-        let Some(modal) = self.modal.clone() else {
-            return;
-        };
+    fn handle_modal_key(&mut self, key: KeyEvent) -> Option<KeyOutcome> {
+        let modal = self.modal.clone()?;
         match modal {
             // 占位符选项不会触发待处理的选择动作；其余模态键逻辑如下。
             Modal::Message { .. } => {
                 self.modal = None;
+            }
+            Modal::BatchError {
+                state_idx,
+                editor_available,
+                ..
+            } => {
+                if key.code == KeyCode::Char('e')
+                    && editor_available
+                    && let Some(req) = self.build_editor_request(state_idx)
+                {
+                    self.modal = None;
+                    self.jump_to_state(state_idx);
+                    return Some(KeyOutcome::Editor(req));
+                }
+                self.modal = None;
+                self.jump_to_state(state_idx);
             }
             Modal::SecretPrompt {
                 state_idx,
@@ -1018,21 +1099,68 @@ impl App {
                 _ => {}
             },
         }
+        None
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> KeyOutcome {
         if self.modal.is_some() {
-            self.handle_modal_key(key);
+            if let Some(outcome) = self.handle_modal_key(key) {
+                return outcome;
+            }
+            return KeyOutcome::Continue;
+        }
+        if self.search_editing {
+            match key.code {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search.push(c);
+                    self.list_cursor = 0;
+                    self.detail_cursor = 0;
+                    self.detail_scroll = 0;
+                    self.list_scroll.set(0);
+                }
+                KeyCode::Backspace => {
+                    self.search.pop();
+                    self.list_cursor = 0;
+                    self.detail_cursor = 0;
+                    self.detail_scroll = 0;
+                    self.list_scroll.set(0);
+                }
+                KeyCode::Enter => {
+                    self.search_editing = false;
+                    self.list_cursor = 0;
+                    self.detail_cursor = 0;
+                    self.detail_scroll = 0;
+                    self.list_scroll.set(0);
+                    if self.search.is_empty() {
+                        self.status = "已清空搜索".to_string();
+                    } else {
+                        self.focus = Focus::List;
+                        self.status = format!("搜索: {}", self.search);
+                    }
+                }
+                KeyCode::Esc => {
+                    self.search.clear();
+                    self.search_editing = false;
+                    self.list_cursor = 0;
+                    self.detail_cursor = 0;
+                    self.detail_scroll = 0;
+                    self.list_scroll.set(0);
+                    self.status = "已取消搜索".to_string();
+                }
+                _ => {}
+            }
+            self.clamp_cursor();
+            self.clamp_detail_cursor();
             return KeyOutcome::Continue;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('d') => {
-                    self.detail_scroll = self.detail_scroll.saturating_add(10);
+                    self.scroll_detail(true, 10);
                     return KeyOutcome::Continue;
                 }
                 KeyCode::Char('u') => {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
+                    self.scroll_detail(false, 10);
                     return KeyOutcome::Continue;
                 }
                 KeyCode::Char('c') => return KeyOutcome::Quit,
@@ -1041,6 +1169,16 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return KeyOutcome::Quit,
+            KeyCode::Char('/') => {
+                self.search.clear();
+                self.search_editing = true;
+                self.focus = Focus::List;
+                self.list_cursor = 0;
+                self.list_scroll.set(0);
+                self.detail_cursor = 0;
+                self.detail_scroll = 0;
+                self.status = "搜索模式：输入路径关键字，Enter 确认，Esc 取消".to_string();
+            }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Focus::List => Focus::Detail,
@@ -1069,10 +1207,20 @@ impl App {
             }
             KeyCode::Esc if self.focus == Focus::Detail => {
                 self.focus = Focus::List;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Esc if self.focus == Focus::List && !self.search.is_empty() => {
+                self.search.clear();
+                self.list_cursor = 0;
+                self.list_scroll.set(0);
+                self.detail_cursor = 0;
+                self.detail_scroll = 0;
+                self.status = "已清除搜索".to_string();
             }
             KeyCode::Char('f') if self.focus == Focus::List => {
                 self.filter = self.filter.next();
                 self.list_cursor = 0;
+                self.list_scroll.set(0);
                 self.detail_cursor = 0;
                 self.detail_scroll = 0;
                 self.clamp_cursor();
@@ -1084,8 +1232,13 @@ impl App {
                     self.detail_scroll = 0;
                 }
                 Focus::Detail => {
-                    self.detail_cursor = self.detail_cursor.saturating_sub(1);
-                    self.detail_scroll = 0;
+                    let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
+                    if blocks_len <= 1 {
+                        self.scroll_detail(false, 1);
+                    } else if self.detail_cursor > 0 {
+                        self.detail_cursor -= 1;
+                        self.detail_scroll = 0;
+                    }
                 }
             },
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
@@ -1099,10 +1252,12 @@ impl App {
                 }
                 Focus::Detail => {
                     let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
-                    if self.detail_cursor + 1 < blocks_len {
+                    if blocks_len <= 1 {
+                        self.scroll_detail(true, 1);
+                    } else if self.detail_cursor + 1 < blocks_len {
                         self.detail_cursor += 1;
+                        self.detail_scroll = 0;
                     }
-                    self.detail_scroll = 0;
                 }
             },
             KeyCode::Char(' ') => match self.focus {
@@ -1214,10 +1369,13 @@ impl App {
                         self.modal = Some(Modal::ConfirmApply(batch));
                     }
                 }
-                Err(msg) => {
-                    self.modal = Some(Modal::Message {
-                        title: "无法应用".to_string(),
-                        body: msg,
+                Err(failure) => {
+                    self.jump_to_state(failure.state_idx);
+                    let editor_available = self.build_editor_request(failure.state_idx).is_some();
+                    self.modal = Some(Modal::BatchError {
+                        state_idx: failure.state_idx,
+                        message: failure.message,
+                        editor_available,
                     });
                 }
             },
@@ -1226,6 +1384,15 @@ impl App {
         self.clamp_cursor();
         self.clamp_detail_cursor();
         KeyOutcome::Continue
+    }
+
+    fn scroll_detail(&mut self, down: bool, step: usize) {
+        if down {
+            let cap = self.detail_scroll_cap.get();
+            self.detail_scroll = self.detail_scroll.saturating_add(step).min(cap);
+        } else {
+            self.detail_scroll = self.detail_scroll.saturating_sub(step);
+        }
     }
 
     fn jump_next_conflict(&mut self) {
@@ -1274,6 +1441,19 @@ impl App {
                 .custom_override
                 .clone()
                 .unwrap_or_else(|| render_three_way_editable(diff, selected, resolutions)),
+            DiffModel::Added(_) | DiffModel::ModifiedWhole(_) => {
+                if let Some(over) = &state.custom_override {
+                    over.clone()
+                } else {
+                    let data = state.candidate.home.as_ref()?;
+                    if data.kind != EntryKind::Regular
+                        || std::str::from_utf8(&data.content).is_err()
+                    {
+                        return None;
+                    }
+                    data.content.clone()
+                }
+            }
             _ => return None,
         };
         Some(EditorRequest {
@@ -1323,6 +1503,11 @@ impl App {
         if let Some(state) = self.states.get_mut(state_idx) {
             state.custom_override = Some(bytes);
             state.placeholder_selected = false;
+            // 整文件候选没有 hunk 选择，编辑结果本身即视为「选中」。
+            match &mut state.model {
+                DiffModel::Added(w) | DiffModel::ModifiedWhole(w) => w.selected = true,
+                _ => {}
+            }
             if !report.secrets.is_empty() {
                 state.findings = report.secrets;
                 state.allow_secrets = false;
@@ -1332,7 +1517,9 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_plan(
+        state_idx: usize,
         plan_rel: &str,
         kind: ChangeKind,
         action: FileAction,
@@ -1340,15 +1527,21 @@ impl App {
         expected_repo: Option<crate::scan::Fingerprint>,
         allow_secrets: bool,
         report_target: Option<(&str, &[u8], bool)>,
-    ) -> std::result::Result<(PlannedChange, CheckReport), String> {
+    ) -> std::result::Result<(PlannedChange, CheckReport), BatchFailure> {
         let rel = plan_rel.to_string();
         let report = if let Some((r, content, is_symlink)) = report_target {
             let rep = check_content(r, content, is_symlink);
             if let Some(marker) = rep.markers.first() {
-                return Err(format!("{r} 仍包含冲突标记（第 {} 行）", marker.line));
+                return Err(BatchFailure {
+                    state_idx,
+                    message: format!("{r} 仍包含冲突标记（第 {} 行）", marker.line),
+                });
             }
             if let Some(SyntaxOutcome::Failed(msg)) = &rep.syntax {
-                return Err(format!("{r} 语法校验失败: {msg}"));
+                return Err(BatchFailure {
+                    state_idx,
+                    message: format!("{r} 语法校验失败: {msg}"),
+                });
             }
             rep
         } else {
@@ -1367,7 +1560,7 @@ impl App {
         ))
     }
 
-    pub fn build_batch(&self) -> std::result::Result<ApplyBatch, String> {
+    pub fn build_batch(&self) -> std::result::Result<ApplyBatch, BatchFailure> {
         let mut batch = ApplyBatch {
             plans: Vec::new(),
             summaries: Vec::new(),
@@ -1375,7 +1568,7 @@ impl App {
             unconfirmed_secret_indices: Vec::new(),
         };
 
-        for state in &self.states {
+        for (state_idx, state) in self.states.iter().enumerate() {
             let rel = &state.candidate.rel;
             let home_data = state.candidate.home.as_ref();
             let repo_data = state.candidate.repo.as_ref();
@@ -1386,6 +1579,7 @@ impl App {
             {
                 let is_symlink = false;
                 let (plan, report) = Self::build_plan(
+                    state_idx,
                     &ph.rel,
                     ChangeKind::Added,
                     FileAction::Write(TargetData::Regular {
@@ -1408,7 +1602,7 @@ impl App {
 
             match &state.model {
                 DiffModel::Added(w) => {
-                    if !w.selected {
+                    if !w.selected && state.custom_override.is_none() {
                         continue;
                     }
                     let Some(hd) = home_data else { continue };
@@ -1416,43 +1610,69 @@ impl App {
                         continue;
                     }
                     let allow = state.allow_secrets;
-                    match hd.kind {
-                        EntryKind::Regular => {
-                            let content = hd.content.clone();
-                            let (plan, report) = Self::build_plan(
-                                rel,
-                                ChangeKind::Added,
-                                FileAction::Write(TargetData::Regular {
-                                    content: content.clone(),
-                                    executable: hd.executable,
-                                }),
-                                Some(hd.fingerprint.clone()),
-                                None,
-                                allow,
-                                Some((rel.as_str(), content.as_slice(), false)),
-                            )?;
-                            push_with_report(&mut batch, plan, report, format!("A {rel}"), rel);
-                        }
-                        EntryKind::Symlink => {
-                            use std::os::unix::ffi::OsStrExt;
-                            let target = hd.link_target.clone().unwrap_or_default();
-                            let target_bytes = target.as_os_str().as_bytes().to_vec();
-                            let (plan, report) = Self::build_plan(
-                                rel,
-                                ChangeKind::Added,
-                                FileAction::Write(TargetData::Symlink { target }),
-                                Some(hd.fingerprint.clone()),
-                                None,
-                                allow,
-                                Some((rel.as_str(), target_bytes.as_slice(), true)),
-                            )?;
-                            push_with_report(
-                                &mut batch,
-                                plan,
-                                report,
-                                format!("A {rel}（符号链接）"),
-                                rel,
-                            );
+                    if let Some(over) = &state.custom_override {
+                        let content = over.clone();
+                        let (plan, report) = Self::build_plan(
+                            state_idx,
+                            rel,
+                            ChangeKind::Added,
+                            FileAction::Write(TargetData::Regular {
+                                content: content.clone(),
+                                executable: hd.executable,
+                            }),
+                            Some(hd.fingerprint.clone()),
+                            None,
+                            allow,
+                            Some((rel.as_str(), content.as_slice(), false)),
+                        )?;
+                        push_with_report(
+                            &mut batch,
+                            plan,
+                            report,
+                            format!("A {rel}（编辑器结果）"),
+                            rel,
+                        );
+                    } else {
+                        match hd.kind {
+                            EntryKind::Regular => {
+                                let content = hd.content.clone();
+                                let (plan, report) = Self::build_plan(
+                                    state_idx,
+                                    rel,
+                                    ChangeKind::Added,
+                                    FileAction::Write(TargetData::Regular {
+                                        content: content.clone(),
+                                        executable: hd.executable,
+                                    }),
+                                    Some(hd.fingerprint.clone()),
+                                    None,
+                                    allow,
+                                    Some((rel.as_str(), content.as_slice(), false)),
+                                )?;
+                                push_with_report(&mut batch, plan, report, format!("A {rel}"), rel);
+                            }
+                            EntryKind::Symlink => {
+                                use std::os::unix::ffi::OsStrExt;
+                                let target = hd.link_target.clone().unwrap_or_default();
+                                let target_bytes = target.as_os_str().as_bytes().to_vec();
+                                let (plan, report) = Self::build_plan(
+                                    state_idx,
+                                    rel,
+                                    ChangeKind::Added,
+                                    FileAction::Write(TargetData::Symlink { target }),
+                                    Some(hd.fingerprint.clone()),
+                                    None,
+                                    allow,
+                                    Some((rel.as_str(), target_bytes.as_slice(), true)),
+                                )?;
+                                push_with_report(
+                                    &mut batch,
+                                    plan,
+                                    report,
+                                    format!("A {rel}（符号链接）"),
+                                    rel,
+                                );
+                            }
                         }
                     }
                 }
@@ -1473,56 +1693,84 @@ impl App {
                     batch.summaries.push(format!("D {rel}"));
                 }
                 DiffModel::ModifiedWhole(w) => {
-                    if !w.selected || state.placeholder_selected {
+                    if (!w.selected && state.custom_override.is_none())
+                        || state.placeholder_selected
+                    {
                         continue;
                     }
                     let (Some(hd), Some(rd)) = (home_data, repo_data) else {
                         continue;
                     };
                     let allow = state.allow_secrets;
-                    match hd.kind {
-                        EntryKind::Regular => {
-                            let content = hd.content.clone();
-                            let (plan, report) = Self::build_plan(
-                                rel,
-                                ChangeKind::Modified,
-                                FileAction::Write(TargetData::Regular {
-                                    content: content.clone(),
-                                    executable: hd.executable,
-                                }),
-                                Some(hd.fingerprint.clone()),
-                                Some(rd.fingerprint.clone()),
-                                allow,
-                                Some((rel.as_str(), content.as_slice(), false)),
-                            )?;
-                            push_with_report(
-                                &mut batch,
-                                plan,
-                                report,
-                                format!("M {rel}（整文件）"),
-                                rel,
-                            );
-                        }
-                        EntryKind::Symlink => {
-                            use std::os::unix::ffi::OsStrExt;
-                            let target = hd.link_target.clone().unwrap_or_default();
-                            let target_bytes = target.as_os_str().as_bytes().to_vec();
-                            let (plan, report) = Self::build_plan(
-                                rel,
-                                ChangeKind::Modified,
-                                FileAction::Write(TargetData::Symlink { target }),
-                                Some(hd.fingerprint.clone()),
-                                Some(rd.fingerprint.clone()),
-                                allow,
-                                Some((rel.as_str(), target_bytes.as_slice(), true)),
-                            )?;
-                            push_with_report(
-                                &mut batch,
-                                plan,
-                                report,
-                                format!("M {rel}（整文件）"),
-                                rel,
-                            );
+                    if let Some(over) = &state.custom_override {
+                        let content = over.clone();
+                        let (plan, report) = Self::build_plan(
+                            state_idx,
+                            rel,
+                            ChangeKind::Modified,
+                            FileAction::Write(TargetData::Regular {
+                                content: content.clone(),
+                                executable: hd.executable,
+                            }),
+                            Some(hd.fingerprint.clone()),
+                            Some(rd.fingerprint.clone()),
+                            allow,
+                            Some((rel.as_str(), content.as_slice(), false)),
+                        )?;
+                        push_with_report(
+                            &mut batch,
+                            plan,
+                            report,
+                            format!("M {rel}（编辑器结果）"),
+                            rel,
+                        );
+                    } else {
+                        match hd.kind {
+                            EntryKind::Regular => {
+                                let content = hd.content.clone();
+                                let (plan, report) = Self::build_plan(
+                                    state_idx,
+                                    rel,
+                                    ChangeKind::Modified,
+                                    FileAction::Write(TargetData::Regular {
+                                        content: content.clone(),
+                                        executable: hd.executable,
+                                    }),
+                                    Some(hd.fingerprint.clone()),
+                                    Some(rd.fingerprint.clone()),
+                                    allow,
+                                    Some((rel.as_str(), content.as_slice(), false)),
+                                )?;
+                                push_with_report(
+                                    &mut batch,
+                                    plan,
+                                    report,
+                                    format!("M {rel}（整文件）"),
+                                    rel,
+                                );
+                            }
+                            EntryKind::Symlink => {
+                                use std::os::unix::ffi::OsStrExt;
+                                let target = hd.link_target.clone().unwrap_or_default();
+                                let target_bytes = target.as_os_str().as_bytes().to_vec();
+                                let (plan, report) = Self::build_plan(
+                                    state_idx,
+                                    rel,
+                                    ChangeKind::Modified,
+                                    FileAction::Write(TargetData::Symlink { target }),
+                                    Some(hd.fingerprint.clone()),
+                                    Some(rd.fingerprint.clone()),
+                                    allow,
+                                    Some((rel.as_str(), target_bytes.as_slice(), true)),
+                                )?;
+                                push_with_report(
+                                    &mut batch,
+                                    plan,
+                                    report,
+                                    format!("M {rel}（整文件）"),
+                                    rel,
+                                );
+                            }
                         }
                     }
                 }
@@ -1534,6 +1782,7 @@ impl App {
                         continue;
                     };
                     let (plan, report) = Self::build_plan(
+                        state_idx,
                         rel,
                         ChangeKind::Modified,
                         FileAction::Write(TargetData::Regular {
@@ -1565,6 +1814,7 @@ impl App {
                         continue;
                     }
                     let (plan, report) = Self::build_plan(
+                        state_idx,
                         rel,
                         ChangeKind::Modified,
                         FileAction::Write(TargetData::Regular {
@@ -1606,16 +1856,22 @@ impl App {
                         match diff.apply(selected, resolutions) {
                             Ok(c) => c,
                             Err(ThreeWayError::UnresolvedConflicts(ids)) => {
-                                return Err(format!(
-                                    "{rel} 还有未解决的冲突事件: {}",
-                                    ids.iter()
-                                        .map(|id| format!("#{id}"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                ));
+                                return Err(BatchFailure {
+                                    state_idx,
+                                    message: format!(
+                                        "{rel} 还有未解决的冲突事件: {}",
+                                        ids.iter()
+                                            .map(|id| format!("#{id}"))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ),
+                                });
                             }
                             Err(ThreeWayError::EventOverlap) => {
-                                return Err(format!("{rel} 的合并事件发生重叠（内部错误）"));
+                                return Err(BatchFailure {
+                                    state_idx,
+                                    message: format!("{rel} 的合并事件发生重叠（内部错误）"),
+                                });
                             }
                         }
                     };
@@ -1623,6 +1879,7 @@ impl App {
                         continue;
                     }
                     let (plan, report) = Self::build_plan(
+                        state_idx,
                         rel,
                         ChangeKind::Modified,
                         FileAction::Write(TargetData::Regular {
@@ -1940,12 +2197,17 @@ mod tests {
         );
         press(&mut app, 's');
         assert!(
-            matches!(app.modal, Some(Modal::Message { .. })),
+            matches!(app.modal, Some(Modal::BatchError { .. })),
             "unresolved conflict must block apply"
         );
-        // 关闭错误弹窗，进入详情，用 t 采用 home 侧
+        assert_eq!(
+            app.focus,
+            Focus::Detail,
+            "error should jump to target file detail"
+        );
+        // 关闭错误弹窗后已停在目标文件详情，用 t 采用 home 侧
         press(&mut app, 'x');
-        press_tab(&mut app);
+        assert_eq!(app.focus, Focus::Detail);
         press(&mut app, 't');
         press(&mut app, 's');
         assert!(
@@ -1967,13 +2229,39 @@ mod tests {
             ],
             &[],
         );
+        // 默认不展开：只有顶层目录和根文件
         let rows = app.list_rows();
-        // 顶层目录在前，根文件在后
+        assert_eq!(rows.len(), 2);
         assert!(
-            matches!(&rows[0], ListRow::Dir { rel, depth: 0, expanded: true, descendants, .. } if rel == ".config" && descendants.len() == 2)
+            matches!(&rows[0], ListRow::Dir { rel, depth: 0, expanded: false, descendants, .. } if rel == ".config" && descendants.len() == 2)
         );
-        assert!(matches!(&rows[1], ListRow::Dir { rel, depth: 1, .. } if rel == ".config/foo"));
-        assert!(matches!(&rows[2], ListRow::Dir { rel, depth: 2, .. } if rel == ".config/foo/sub"));
+        assert!(matches!(&rows[1], ListRow::File { rel, depth: 0, .. } if rel == ".zshrc"));
+
+        // 光标在 .config；l 展开 .config，但更深层目录仍默认折叠
+        press(&mut app, 'l');
+        let rows = app.list_rows();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            matches!(&rows[0], ListRow::Dir { rel, depth: 0, expanded: true, .. } if rel == ".config")
+        );
+        assert!(
+            matches!(&rows[1], ListRow::Dir { rel, depth: 1, expanded: false, .. } if rel == ".config/foo")
+        );
+        assert!(matches!(&rows[2], ListRow::File { rel, depth: 0, .. } if rel == ".zshrc"));
+
+        // 逐层展开 .config/foo 与 .config/foo/sub
+        press(&mut app, 'j');
+        press(&mut app, 'l');
+        press(&mut app, 'j');
+        press(&mut app, 'l');
+        let rows = app.list_rows();
+        assert_eq!(rows.len(), 6);
+        assert!(
+            matches!(&rows[1], ListRow::Dir { rel, depth: 1, expanded: true, .. } if rel == ".config/foo")
+        );
+        assert!(
+            matches!(&rows[2], ListRow::Dir { rel, depth: 2, expanded: true, .. } if rel == ".config/foo/sub")
+        );
         assert!(
             matches!(&rows[3], ListRow::File { rel, depth: 3, .. } if rel == ".config/foo/sub/b.json")
         );
@@ -1982,21 +2270,24 @@ mod tests {
         );
         assert!(matches!(&rows[5], ListRow::File { rel, depth: 0, .. } if rel == ".zshrc"));
 
-        // 第一条是 .config 目录；h 折叠
-        press(&mut app, 'h');
-        let rows = app.list_rows();
-        assert!(matches!(&rows[0], ListRow::Dir { rel, expanded: false, .. } if rel == ".config"));
-        assert!(matches!(&rows[1], ListRow::File { rel, .. } if rel == ".zshrc"));
-        // l 展开
-        press(&mut app, 'l');
-        assert_eq!(app.list_rows().len(), 6);
-        // 移到 .zshrc 文件，h 回到父目录不存在则不动
-        for _ in 0..5 {
+        // 移到 .zshrc 文件（根文件在列表末尾）
+        for _ in 0..3 {
             press(&mut app, 'j');
         }
+        assert!(
+            matches!(&app.list_rows()[app.list_cursor], ListRow::File { rel, .. } if rel == ".zshrc")
+        );
+        // h 从根文件无父目录可回，保持不动
         press(&mut app, 'h');
-        let rows = app.list_rows();
-        assert!(matches!(&rows[app.list_cursor], ListRow::File { rel, .. } if rel == ".zshrc"));
+        assert!(
+            matches!(&app.list_rows()[app.list_cursor], ListRow::File { rel, .. } if rel == ".zshrc")
+        );
+        // 回到 .config 折叠
+        for _ in 0..5 {
+            press(&mut app, 'k');
+        }
+        press(&mut app, 'h');
+        assert_eq!(app.list_rows().len(), 2);
     }
 
     #[test]
@@ -2010,7 +2301,7 @@ mod tests {
             &[],
         );
         let rows = app.list_rows();
-        assert_eq!(rows.len(), 4); // .config 目录 + .config/foo 目录 + 2 个文件
+        assert_eq!(rows.len(), 1); // 默认折叠，只剩顶层 .config 目录
         let dir_row = rows
             .iter()
             .position(|row| matches!(row, ListRow::Dir { rel, depth: 0, .. } if rel == ".config"))
@@ -2033,5 +2324,140 @@ mod tests {
         assert_eq!(app.states.iter().filter(|s| s.has_selection()).count(), 1);
         press(&mut app, 'n');
         assert_eq!(app.states.iter().filter(|s| s.has_selection()).count(), 0);
+    }
+
+    #[test]
+    fn search_filters_tree_and_esc_exits_detail() {
+        let (_tmp, mut app) = setup(
+            &[
+                (".zshrc", "alias x=y\n"),
+                (".config/foo/a.json", "{\"a\": 1}\n"),
+                (".config/foo/bar/b.lua", "return {}\n"),
+            ],
+            &[],
+        );
+        // 默认折叠：只有顶层 .config 和 .zshrc 两行
+        assert_eq!(app.list_rows().len(), 2);
+
+        press(&mut app, '/');
+        assert!(app.search_editing);
+        for c in "BAR".chars() {
+            press(&mut app, c);
+        }
+        assert_eq!(app.search, "BAR");
+        // 搜索时路径子树自动展开，只显示匹配项的祖先目录和匹配文件
+        let rows = app.list_rows();
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, ListRow::File { rel, .. } if rel == ".config/foo/bar/b.lua"))
+        );
+        assert!(!rows.iter().any(|r| matches!(r, ListRow::File { rel, .. } if rel == ".config/foo/a.json" || rel == ".zshrc")));
+        // Enter 确认搜索并退出输入状态
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.search_editing);
+        assert_eq!(app.search, "BAR");
+
+        // 移到匹配文件并进入详情，Esc 退出详情回到列表
+        for _ in 0..3 {
+            press(&mut app, 'j');
+        }
+        assert!(
+            matches!(app.current_row(), Some(ListRow::File { rel, .. }) if rel == ".config/foo/bar/b.lua")
+        );
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Detail);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::List);
+        // 列表焦点下再按 Esc 清除搜索
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.search.is_empty());
+        assert_eq!(app.list_rows().len(), 2);
+
+        // 搜索输入中按 Esc 直接取消
+        press(&mut app, '/');
+        press(&mut app, 'x');
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.search_editing);
+        assert!(app.search.is_empty());
+    }
+
+    #[test]
+    fn batch_error_jumps_to_target_and_editor_override_resolves_markers() {
+        let conflict = "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n";
+        let (_tmp, mut app) = setup(&[(".config/foo/conf.txt", conflict)], &[]);
+        // 选中顶层 .config 目录下的文件
+        press(&mut app, ' ');
+        // 此时还处于 List；build_batch 会报冲突标记错误，应跳到文件详情并给出 BatchError
+        press(&mut app, 's');
+        let editor_available = match &app.modal {
+            Some(Modal::BatchError {
+                state_idx,
+                editor_available,
+                ..
+            }) => {
+                assert_eq!(*state_idx, 0);
+                *editor_available
+            }
+            other => panic!("expected BatchError modal, got {other:?}"),
+        };
+        assert!(editor_available);
+        assert_eq!(app.focus, Focus::Detail);
+        assert!(matches!(
+            app.current_row(),
+            Some(ListRow::File { state_idx: 0, rel, .. }) if rel == ".config/foo/conf.txt"
+        ));
+
+        let outcome = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        let KeyOutcome::Editor(req) = outcome else {
+            panic!("pressing e in BatchError should open editor");
+        };
+        assert_eq!(req.state_idx, 0);
+        assert!(String::from_utf8_lossy(&req.content).contains("<<<<<<<"));
+        app.apply_editor_result(req.state_idx, Ok(b"line1\nresolved\n".to_vec()));
+        assert!(app.states[0].custom_override.is_some());
+
+        press(&mut app, 's');
+        assert!(
+            matches!(app.modal, Some(Modal::ConfirmApply(_))),
+            "status={}",
+            app.status
+        );
+        press(&mut app, 'y');
+        assert_eq!(
+            fs::read_to_string(app.repo.join(".config/foo/conf.txt")).unwrap(),
+            "line1\nresolved\n"
+        );
+    }
+
+    #[test]
+    fn detail_focus_scrolls_whole_file_preview() {
+        let long_text = (0..40).map(|i| format!("line {i}\n")).collect::<String>();
+        let (tmp, mut app) = setup(&[(".zshrc", &long_text)], &[]);
+        let _ = tmp;
+        // 根目录文件 .zshrc 是第一个可见行
+        app.list_cursor = 0;
+        assert!(matches!(app.current_row(), Some(ListRow::File { rel, .. }) if rel == ".zshrc"));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Detail);
+        // 渲染时会写入可滚动上限；这里模拟已经渲染过
+        app.detail_scroll_cap.set(20);
+        press(&mut app, 'j');
+        assert_eq!(app.detail_scroll, 1);
+        press(&mut app, 'j');
+        assert_eq!(app.detail_scroll, 2);
+        press(&mut app, 'k');
+        assert_eq!(app.detail_scroll, 1);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.detail_scroll, 11);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.detail_scroll, 20, "scroll must clamp at cap");
+        press(&mut app, 'j');
+        assert_eq!(app.detail_scroll, 20);
+        // Space 仍然是整文件选择开关
+        press(&mut app, ' ');
+        assert!(app.states[0].has_selection());
+        // Esc 回到列表
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::List);
     }
 }

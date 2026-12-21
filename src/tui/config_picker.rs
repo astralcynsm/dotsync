@@ -13,6 +13,7 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::IsTerminal;
@@ -65,6 +66,8 @@ pub struct ConfigPicker {
     expanded: BTreeSet<String>,
     cache: BTreeMap<String, DirListing>,
     pub cursor: usize,
+    /// 列表视口顶部行号（由渲染时的平滑滚动更新）。
+    pub list_scroll: Cell<usize>,
     pub status: String,
 }
 
@@ -99,6 +102,7 @@ impl ConfigPicker {
             expanded: BTreeSet::new(),
             cache: BTreeMap::new(),
             cursor: 0,
+            list_scroll: Cell::new(0),
             status,
         };
         picker.load_dir("")?;
@@ -424,12 +428,9 @@ fn render_picker(frame: &mut Frame, picker: &ConfigPicker) {
 
     let rows = picker.rows();
     let inner_height = main[0].height.saturating_sub(2) as usize;
-    let start = if rows.is_empty() || inner_height == 0 {
-        0
-    } else {
-        let cursor = picker.cursor.min(rows.len().saturating_sub(1));
-        (cursor + 1).saturating_sub(inner_height)
-    };
+    let cursor = picker.cursor.min(rows.len().saturating_sub(1));
+    let start = super::adjust_scroll(cursor, picker.list_scroll.get(), rows.len(), inner_height);
+    picker.list_scroll.set(start);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (pos, row) in rows.iter().enumerate().skip(start).take(inner_height) {
         let is_current = pos == picker.cursor;

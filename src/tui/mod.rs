@@ -18,6 +18,23 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
+/// 列表视口的平滑滚动：只有光标越出当前视口时才移动 `start`，
+/// 因此在底部往回移动时选中框会先在列表内往上走，而不是把光标钉在底部。
+pub(crate) fn adjust_scroll(cursor: usize, scroll: usize, total: usize, height: usize) -> usize {
+    if total == 0 || height == 0 {
+        return 0;
+    }
+    let cursor = cursor.min(total - 1);
+    let max_start = total.saturating_sub(height);
+    let mut start = scroll.min(max_start);
+    if cursor < start {
+        start = cursor;
+    } else if cursor >= start + height {
+        start = cursor + 1 - height;
+    }
+    start.min(max_start)
+}
+
 pub fn run(repo: PathBuf, home: PathBuf) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         anyhow::bail!("dotsync TUI 需要在终端中运行");
@@ -125,4 +142,27 @@ fn edit_file(req: &EditorRequest) -> std::result::Result<Vec<u8>, String> {
         return Err(format!("编辑器退出码: {status}"));
     }
     std::fs::read(&path).map_err(|e| format!("无法读取编辑结果: {e}"))
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::adjust_scroll;
+
+    #[test]
+    fn scroll_waits_for_cursor_to_leave_viewport() {
+        // 高度 5：光标 0..4 时视口不动
+        assert_eq!(adjust_scroll(4, 0, 10, 5), 0);
+        // 到达底部继续向下才滚动
+        assert_eq!(adjust_scroll(5, 0, 10, 5), 1);
+        // 从底部往回走：视口保持，光标在视口内向上移动
+        assert_eq!(adjust_scroll(4, 1, 10, 5), 1);
+        assert_eq!(adjust_scroll(2, 1, 10, 5), 1);
+        // 越过视口上沿后视口才跟随
+        assert_eq!(adjust_scroll(0, 1, 10, 5), 0);
+        // 视口下移后四周边界
+        assert_eq!(adjust_scroll(9, 1, 10, 5), 5);
+        assert_eq!(adjust_scroll(9, 5, 10, 5), 5);
+        assert_eq!(adjust_scroll(0, 0, 0, 5), 0);
+        assert_eq!(adjust_scroll(0, 3, 10, 0), 0);
+    }
 }

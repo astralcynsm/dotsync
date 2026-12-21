@@ -52,21 +52,9 @@ struct DetailView {
     block_starts: Vec<usize>,
 }
 
-fn preview_lines(data: Option<&EntryData>, max_lines: usize) -> Vec<String> {
-    let Some(data) = data else {
-        return vec!["（文件不存在）".to_string()];
-    };
-    if data.kind == EntryKind::Symlink {
-        return vec![format!(
-            "符号链接 -> {}",
-            data.link_target
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        )];
-    }
-    let Ok(text) = std::str::from_utf8(&data.content) else {
-        return vec![format!("[二进制文件，{} 字节]", data.content.len())];
+fn preview_content(content: &[u8], max_lines: usize) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(content) else {
+        return vec![format!("[二进制文件，{} 字节]", content.len())];
     };
     let mut out = Vec::new();
     for (i, line) in text.split_inclusive('\n').enumerate() {
@@ -81,6 +69,22 @@ fn preview_lines(data: Option<&EntryData>, max_lines: usize) -> Vec<String> {
         out.push("（空文件）".to_string());
     }
     out
+}
+
+fn preview_lines(data: Option<&EntryData>, max_lines: usize) -> Vec<String> {
+    let Some(data) = data else {
+        return vec!["（文件不存在）".to_string()];
+    };
+    if data.kind == EntryKind::Symlink {
+        return vec![format!(
+            "符号链接 -> {}",
+            data.link_target
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        )];
+    }
+    preview_content(&data.content, max_lines)
 }
 
 fn selection_marker(state: &super::app::CandidateState) -> String {
@@ -199,9 +203,13 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
                     plain_style(),
                 ));
             }
-            let data = state.candidate.home.as_ref();
             let max = 2000;
-            for line in preview_lines(data, max) {
+            let lines = if let Some(over) = &state.custom_override {
+                preview_content(over, max)
+            } else {
+                preview_lines(state.candidate.home.as_ref(), max)
+            };
+            for line in lines {
                 body.push(DLine::new(line, plain_style()));
             }
             let _ = w;
@@ -404,15 +412,16 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
 fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     let rows = app.list_rows();
     let inner_height = area.height.saturating_sub(2) as usize;
-    let start = if rows.is_empty() || inner_height == 0 {
-        0
-    } else {
-        let cursor = app.list_cursor.min(rows.len().saturating_sub(1));
-        (cursor + 1).saturating_sub(inner_height)
-    };
+    let cursor = app.list_cursor.min(rows.len().saturating_sub(1));
+    let start = super::adjust_scroll(cursor, app.list_scroll.get(), rows.len(), inner_height);
+    app.list_scroll.set(start);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if rows.is_empty() {
-        lines.push(Line::from("没有待处理的差异"));
+        lines.push(Line::from(if app.search.is_empty() {
+            "没有待处理的差异"
+        } else {
+            "没有匹配的候选"
+        }));
     }
     for (pos, row) in rows.iter().enumerate().skip(start).take(inner_height) {
         let is_current = app.focus == Focus::List && pos == app.list_cursor;
@@ -487,18 +496,38 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
         };
         lines.push(Line::from(Span::styled(text, style)));
     }
-    let title = format!(
-        " 候选 {} [{}]{} ",
-        app.visible_indices().len(),
-        app.filter.label(),
-        if app.filter != Filter::All {
-            "（f 切换）"
-        } else {
-            ""
-        }
+    let title = if app.search_editing {
+        format!(" 搜索: /{}_  (Enter 确认, Esc 取消) ", app.search)
+    } else if !app.search.is_empty() {
+        format!(
+            " 候选 {} [{}] 搜索: \"{}\" ",
+            app.visible_indices().len(),
+            app.filter.label(),
+            app.search
+        )
+    } else {
+        format!(
+            " 候选 {} [{}]{} ",
+            app.visible_indices().len(),
+            app.filter.label(),
+            if app.filter != Filter::All {
+                "（f 切换）"
+            } else {
+                ""
+            }
+        )
+    };
+    let border_style = if app.focus == Focus::List {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let paragraph = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(title),
     );
-    let paragraph =
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(paragraph, area);
 }
 
@@ -557,8 +586,17 @@ fn render_directory_detail(
     lines.push(Line::from("a      全选非敏感文件      n  清空此目录"));
     lines.push(Line::from("l / Enter  展开    h  折叠或回到父目录"));
     lines.push(Line::from("Tab / Esc  返回列表"));
-    let paragraph =
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" 目录详情 "));
+    let border_style = if app.focus == Focus::Detail {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let paragraph = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(" 目录详情 "),
+    );
     frame.render_widget(paragraph, area);
 }
 
@@ -593,8 +631,11 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     if body_height == 0 {
         // 空间极小时至少显示一行正文
     }
-    let start = offset.min(detail.body.len());
     let take = body_height.max(1);
+    let max_offset = detail.body.len().saturating_sub(take);
+    app.detail_scroll_cap
+        .set(max_offset.saturating_sub(block_start));
+    let start = offset.min(detail.body.len());
     for line in detail.body.iter().skip(start).take(take) {
         lines.push(Line::from(Span::styled(line.text.clone(), line.style)));
     }
@@ -602,11 +643,23 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         " 详情 {} ",
         match app.focus {
             Focus::List => "（Tab 进入）",
-            Focus::Detail => "（j/k 选择块，Space 切换，o/t 冲突，c 下一个冲突，e 编辑器）",
+            Focus::Detail => {
+                "（j/k 选块/滚动，Space 切换，o/t 冲突，c 下一个冲突，e 编辑器，Esc 返回列表）"
+            }
         }
     );
+    let border_style = if app.focus == Focus::Detail {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
     let paragraph = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title(title),
+        )
         .wrap(ratatui::widgets::Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
@@ -726,6 +779,51 @@ fn render_message_modal(frame: &mut Frame, app: &App, rect: Rect) {
     frame.render_widget(p, rect);
 }
 
+fn render_batch_error_modal(frame: &mut Frame, app: &App, rect: Rect) {
+    let Some(Modal::BatchError {
+        state_idx,
+        message,
+        editor_available,
+    }) = &app.modal
+    else {
+        return;
+    };
+    let rel = app
+        .states
+        .get(*state_idx)
+        .map(|s| s.candidate.rel.as_str())
+        .unwrap_or("?");
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("目标文件: {rel}"),
+        bold_style(),
+    )));
+    lines.push(Line::from(message.clone()));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "已跳到目标文件详情。",
+        Style::default().fg(Color::Cyan),
+    )));
+    lines.push(Line::from(
+        "冲突标记（<<<<<<< / ======= / >>>>>>>）需要手动删除或解决。",
+    ));
+    if *editor_available {
+        lines.push(Line::from(
+            "按 e 用编辑器打开该文件并解决；保存后会自动重新检查，再按 s 应用。",
+        ));
+    } else {
+        lines.push(Line::from(
+            "该文件不支持编辑器；请手动处理、调整 hunk 选择，或取消选择。",
+        ));
+    }
+    lines.push(Line::from("其他按键 / Esc 关闭本提示（留在目标文件详情）"));
+    let p = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).title(" 无法应用 "))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(Clear, rect);
+    frame.render_widget(p, rect);
+}
+
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let chunks = Layout::default()
@@ -755,12 +853,16 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_list(frame, app, main[0]);
     render_detail(frame, app, main[1]);
 
-    let hints = match app.focus {
-        Focus::List => {
-            "j/k 移动  h/l 折叠/展开  Space 切换/目录全选  Enter 展开/详情  a 全选  n 清空  f 筛选  s 应用  q 退出"
-        }
-        Focus::Detail => {
-            "j/k 选块  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  Ctrl-d/u 滚动  Tab 返回列表  s 应用  q 退出"
+    let hints = if app.search_editing {
+        "输入路径关键字  Enter 确认  Esc 取消  Backspace 删除"
+    } else {
+        match app.focus {
+            Focus::List => {
+                "j/k 移动  h/l 折叠/展开  / 搜索  Space 切换/目录全选  Enter 展开/详情  a 全选  n 清空  f 筛选  s 应用  q 退出"
+            }
+            Focus::Detail => {
+                "j/k 选块/滚动  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  Ctrl-d/u 滚动  Esc/Tab 返回列表  s 应用  q 退出"
+            }
         }
     };
     let footer = Paragraph::new(format!("{}\n{hints}", app.status))
@@ -772,6 +874,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             Modal::Message { body, .. } => body.lines().count() as u16 + 3,
             Modal::SecretPrompt { findings, .. } => findings.len().min(12) as u16 + 9,
             Modal::ConfirmApply(batch) => (batch.summaries.len() + batch.warnings.len()) as u16 + 7,
+            Modal::BatchError { .. } => 12,
         };
         let width = area.width.saturating_sub(4).clamp(1, 100);
         let height = if area.height > 2 {
@@ -786,6 +889,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             Modal::Message { .. } => render_message_modal(frame, app, rect),
             Modal::SecretPrompt { .. } => render_secret_modal(frame, app, rect),
             Modal::ConfirmApply(_) => render_confirm_modal(frame, app, rect),
+            Modal::BatchError { .. } => render_batch_error_modal(frame, app, rect),
         }
     }
 }
