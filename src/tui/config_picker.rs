@@ -1,7 +1,7 @@
 use crate::config::{CONFIG_FILE, Config};
 use anyhow::{Context, Result, bail};
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -66,6 +66,8 @@ pub struct ConfigPicker {
     expanded: BTreeSet<String>,
     cache: BTreeMap<String, DirListing>,
     pub cursor: usize,
+    /// vim 风格数字前缀（例如 5j）。
+    pending_count: usize,
     /// 列表视口顶部行号（由渲染时的平滑滚动更新）。
     pub list_scroll: Cell<usize>,
     pub status: String,
@@ -102,6 +104,7 @@ impl ConfigPicker {
             expanded: BTreeSet::new(),
             cache: BTreeMap::new(),
             cursor: 0,
+            pending_count: 0,
             list_scroll: Cell::new(0),
             status,
         };
@@ -236,14 +239,14 @@ impl ConfigPicker {
         self.rows().into_iter().nth(self.cursor)
     }
 
-    fn move_cursor(&mut self, down: bool) {
+    fn move_cursor(&mut self, down: bool, count: usize) {
         if down {
             let len = self.rows().len();
-            if self.cursor + 1 < len {
-                self.cursor += 1;
+            if len > 0 {
+                self.cursor = (self.cursor + count).min(len - 1);
             }
         } else {
-            self.cursor = self.cursor.saturating_sub(1);
+            self.cursor = self.cursor.saturating_sub(count);
         }
     }
 
@@ -377,6 +380,23 @@ impl ConfigPicker {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerOutcome {
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && let KeyCode::Char(c) = key.code
+            && c.is_ascii_digit()
+        {
+            let digit = c.to_digit(10).unwrap_or(0) as usize;
+            if self.pending_count > 0 || digit != 0 {
+                self.pending_count = self.pending_count.saturating_mul(10).saturating_add(digit);
+                self.status = format!("计数: {}（等待 j/k）", self.pending_count);
+            }
+            return PickerOutcome::Continue;
+        }
+        let motion_count = if self.pending_count > 0 {
+            self.pending_count
+        } else {
+            1
+        };
+        self.pending_count = 0;
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return PickerOutcome::Cancelled,
             KeyCode::Char('s') => {
@@ -386,8 +406,8 @@ impl ConfigPicker {
                 return PickerOutcome::Continue;
             }
             KeyCode::Char('n') => self.clear_selection(),
-            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(false),
-            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(true),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(false, motion_count),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(true, motion_count),
             KeyCode::Right | KeyCode::Char('l') => self.expand_right(),
             KeyCode::Left | KeyCode::Char('h') => self.left(),
             KeyCode::Enter => self.toggle_expand_current(),

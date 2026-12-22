@@ -260,6 +260,8 @@ pub struct App {
     pub search: String,
     /// 是否正在输入搜索关键字。
     pub search_editing: bool,
+    /// vim 风格数字前缀（例如 5j）。
+    pub pending_count: usize,
     pub list_cursor: usize,
     /// 列表视口顶部行号；由渲染时的平滑滚动更新。
     pub list_scroll: Cell<usize>,
@@ -434,6 +436,7 @@ impl App {
             expanded: BTreeSet::new(),
             search: String::new(),
             search_editing: false,
+            pending_count: 0,
             list_cursor: 0,
             list_scroll: Cell::new(0),
             focus: Focus::List,
@@ -458,6 +461,7 @@ impl App {
         self.skipped = result.skipped;
         self.search.clear();
         self.search_editing = false;
+        self.pending_count = 0;
         self.list_cursor = 0;
         self.list_scroll.set(0);
         self.detail_cursor = 0;
@@ -589,7 +593,12 @@ impl App {
         {
             self.set_dir_expanded(&rel, true);
             self.clamp_cursor();
+            return;
         }
+        // 已展开的目录或文件：l / 右方向切到右侧详情
+        self.focus = Focus::Detail;
+        self.detail_scroll = 0;
+        self.clamp_detail_cursor();
     }
 
     fn tree_left(&mut self) {
@@ -642,6 +651,22 @@ impl App {
         self.detail_cursor = 0;
         self.detail_scroll = 0;
         self.focus = Focus::Detail;
+        if let DiffModel::ThreeWay {
+            diff, resolutions, ..
+        } = &self.states[state_idx].model
+        {
+            let blocks = self.states[state_idx].blocks();
+            if let Some(pos) = blocks.iter().position(|block| match *block {
+                BlockRef::Event(id) => diff.events.iter().any(|event| {
+                    event.id == id
+                        && event.kind == MergeEventKind::Conflict
+                        && !resolutions.contains_key(&id)
+                }),
+                _ => false,
+            }) {
+                self.detail_cursor = pos;
+            }
+        }
         self.clamp_detail_cursor();
         self.status = format!("已跳到 {rel}");
     }
@@ -1153,6 +1178,23 @@ impl App {
             self.clamp_detail_cursor();
             return KeyOutcome::Continue;
         }
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && let KeyCode::Char(c) = key.code
+            && c.is_ascii_digit()
+        {
+            let digit = c.to_digit(10).unwrap_or(0) as usize;
+            if self.pending_count > 0 || digit != 0 {
+                self.pending_count = self.pending_count.saturating_mul(10).saturating_add(digit);
+                self.status = format!("计数: {}（等待 j/k 等动作）", self.pending_count);
+            }
+            return KeyOutcome::Continue;
+        }
+        let motion_count = if self.pending_count > 0 {
+            self.pending_count
+        } else {
+            1
+        };
+        self.pending_count = 0;
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('d') => {
@@ -1202,6 +1244,10 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::List => {
                 self.tree_left();
             }
+            KeyCode::Left | KeyCode::Char('h') if self.focus == Focus::Detail => {
+                self.focus = Focus::List;
+                self.detail_scroll = 0;
+            }
             KeyCode::Right | KeyCode::Char('l') if self.focus == Focus::List => {
                 self.tree_right();
             }
@@ -1227,16 +1273,16 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k') => match self.focus {
                 Focus::List => {
-                    self.list_cursor = self.list_cursor.saturating_sub(1);
+                    self.list_cursor = self.list_cursor.saturating_sub(motion_count);
                     self.detail_cursor = 0;
                     self.detail_scroll = 0;
                 }
                 Focus::Detail => {
                     let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
                     if blocks_len <= 1 {
-                        self.scroll_detail(false, 1);
-                    } else if self.detail_cursor > 0 {
-                        self.detail_cursor -= 1;
+                        self.scroll_detail(false, motion_count);
+                    } else {
+                        self.detail_cursor = self.detail_cursor.saturating_sub(motion_count);
                         self.detail_scroll = 0;
                     }
                 }
@@ -1244,8 +1290,8 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => match self.focus {
                 Focus::List => {
                     let len = self.list_rows().len();
-                    if self.list_cursor + 1 < len {
-                        self.list_cursor += 1;
+                    if len > 0 {
+                        self.list_cursor = (self.list_cursor + motion_count).min(len - 1);
                     }
                     self.detail_cursor = 0;
                     self.detail_scroll = 0;
@@ -1253,9 +1299,10 @@ impl App {
                 Focus::Detail => {
                     let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
                     if blocks_len <= 1 {
-                        self.scroll_detail(true, 1);
-                    } else if self.detail_cursor + 1 < blocks_len {
-                        self.detail_cursor += 1;
+                        self.scroll_detail(true, motion_count);
+                    } else {
+                        self.detail_cursor =
+                            (self.detail_cursor + motion_count).min(blocks_len - 1);
                         self.detail_scroll = 0;
                     }
                 }
@@ -2459,5 +2506,74 @@ mod tests {
         // Esc 回到列表
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::List);
+    }
+
+    #[test]
+    fn hl_switches_panes_and_vim_count_moves_by_n() {
+        let long_text = (0..60).map(|i| format!("line {i}\n")).collect::<String>();
+        let (_tmp, mut app) = setup(
+            &[
+                (".zshrc", &long_text),
+                (".config/foo/a.json", "{\"a\": 1}\n"),
+                (".config/foo/b.json", "{\"b\": 2}\n"),
+                (".config/foo/c.json", "{\"c\": 3}\n"),
+            ],
+            &[],
+        );
+        // 默认 .config 折叠：第一行 .config 目录，l 展开；再按 l 进入右侧目录详情，h 回左侧
+        assert_eq!(app.focus, Focus::List);
+        press(&mut app, 'l');
+        assert_eq!(app.focus, Focus::List);
+        press(&mut app, 'l');
+        assert_eq!(app.focus, Focus::Detail);
+        press(&mut app, 'h');
+        assert_eq!(app.focus, Focus::List);
+
+        // 进入 .zshrc 详情，测试 5j / 2k 滚动
+        // 先把光标移到 .zshrc：展开后树里有 .config、.config/foo、.zshrc
+        let rows = app.list_rows();
+        let pos = rows
+            .iter()
+            .position(|row| matches!(row, ListRow::File { rel, .. } if rel == ".zshrc"))
+            .unwrap();
+        app.list_cursor = pos;
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Detail);
+        app.detail_scroll_cap.set(30);
+        press(&mut app, '5');
+        assert_eq!(app.pending_count, 5);
+        press(&mut app, 'j');
+        assert_eq!(app.pending_count, 0);
+        assert_eq!(app.detail_scroll, 5);
+        press(&mut app, '2');
+        press(&mut app, 'k');
+        assert_eq!(app.detail_scroll, 3);
+
+        // h 从详情回到列表，j/k 可以继续移动列表光标并滚动左栏
+        press(&mut app, 'h');
+        assert_eq!(app.focus, Focus::List);
+        app.list_cursor = 0;
+        press(&mut app, '3');
+        press(&mut app, 'j');
+        assert_eq!(app.list_cursor, 3.min(app.list_rows().len() - 1));
+    }
+
+    #[test]
+    fn config_picker_supports_numeric_count_moves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+            fs::write(home.join(name), "x").unwrap();
+        }
+        let mut picker = super::super::config_picker::ConfigPicker::new(repo, home, None).unwrap();
+        let _ = picker.handle_key(key('3'));
+        let _ = picker.handle_key(key('j'));
+        assert_eq!(picker.cursor, 3);
+        let _ = picker.handle_key(key('2'));
+        let _ = picker.handle_key(key('k'));
+        assert_eq!(picker.cursor, 1);
     }
 }

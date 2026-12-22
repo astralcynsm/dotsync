@@ -1,5 +1,5 @@
 use super::app::{App, BlockRef, DiffModel, Filter, Focus, ListRow, Modal};
-use crate::diff::{ConflictChoice, LineTag, MergeEventKind};
+use crate::diff::{ConflictChoice, LineTag, MergeEventKind, TwoWayDiff};
 use crate::scan::{EntryData, EntryKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -85,6 +85,30 @@ fn preview_lines(data: Option<&EntryData>, max_lines: usize) -> Vec<String> {
         )];
     }
     preview_content(&data.content, max_lines)
+}
+
+/// 给三路合并事件展示「base → side」的行级 diff 区块。
+fn push_diff_section(
+    body: &mut Vec<DLine>,
+    base: &[String],
+    side: &[String],
+    label: &str,
+    label_style: Style,
+    indent: &str,
+) {
+    body.push(DLine::new(label, label_style));
+    let base_text: String = base.concat();
+    let side_text: String = side.concat();
+    let diff = TwoWayDiff::from_text(&base_text, &side_text);
+    for line in &diff.lines {
+        let text = line.text.trim_end_matches(['\r', '\n']);
+        let (prefix, style) = match line.tag {
+            LineTag::Equal => ("  ", dim_style()),
+            LineTag::Delete => ("- ", Style::default().fg(Color::Red)),
+            LineTag::Insert => ("+ ", Style::default().fg(Color::Green)),
+        };
+        body.push(DLine::new(format!("{indent}{prefix}{text}"), style));
+    }
 }
 
 fn selection_marker(state: &super::app::CandidateState) -> String {
@@ -177,6 +201,28 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
             "已有编辑器结果（覆盖 hunk 选择；按 n 清除）",
             Style::default().fg(Color::Magenta),
         ));
+    }
+    if let DiffModel::ThreeWay {
+        diff, resolutions, ..
+    } = &state.model
+    {
+        let total = diff.conflicts().count();
+        if total > 0 {
+            let unresolved = diff
+                .conflicts()
+                .filter(|event| !resolutions.contains_key(&event.id))
+                .count();
+            header.push(DLine::new(
+                format!(
+                    "冲突: 共 {total} 个，未解决 {unresolved} 个（o 保留仓库侧 / t 采用 home 侧 / e 编辑器 / c 下一个）"
+                ),
+                if unresolved > 0 {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    selected_style()
+                },
+            ));
+        }
     }
 
     let mut body: Vec<DLine> = Vec::new();
@@ -301,18 +347,16 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
                 let marker = if is_cursor { "▶" } else { " " };
                 match event.kind {
                     MergeEventKind::OursOnly => {
-                        body.push(DLine::new(
-                            format!("{marker} ── 仓库侧已有改动（自动保留）──"),
+                        push_diff_section(
+                            &mut body,
+                            &event.base_lines,
+                            &event.ours_lines,
+                            &format!("{marker} ── 仓库侧 (ours) 已有改动（自动保留） ──"),
                             Style::default()
                                 .fg(Color::Blue)
                                 .add_modifier(Modifier::BOLD),
-                        ));
-                        for line in &event.ours_lines {
-                            body.push(DLine::new(
-                                format!("    {}", line.trim_end_matches(['\r', '\n'])),
-                                Style::default().fg(Color::Blue),
-                            ));
-                        }
+                            "    ",
+                        );
                     }
                     MergeEventKind::TheirsChange => {
                         let is_selected = selected.contains(&event.id);
@@ -333,33 +377,32 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
                             Style::default().add_modifier(Modifier::BOLD)
                         };
                         body.push(DLine::new(head, style));
-                        for line in &event.base_lines {
-                            body.push(DLine::new(
-                                format!("  - {}", line.trim_end_matches(['\r', '\n'])),
-                                if is_selected {
-                                    dim_style()
-                                } else {
-                                    Style::default().fg(Color::Red)
-                                },
-                            ));
-                        }
-                        for line in &event.theirs_lines {
-                            body.push(DLine::new(
-                                format!("  + {}", line.trim_end_matches(['\r', '\n'])),
-                                if is_selected {
-                                    Style::default().fg(Color::Green)
-                                } else {
-                                    dim_style()
-                                },
-                            ));
-                        }
+                        let label_style = if is_selected {
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().add_modifier(Modifier::BOLD)
+                        };
+                        push_diff_section(
+                            &mut body,
+                            &event.base_lines,
+                            &event.theirs_lines,
+                            "    home 侧 (theirs) 相比 HEAD 的改动：",
+                            label_style,
+                            "      ",
+                        );
+                        body.push(DLine::new(
+                            "    Space 切换是否并入；未选中时保留仓库原内容",
+                            dim_style(),
+                        ));
                     }
                     MergeEventKind::Conflict => {
                         let choice = resolutions.get(&event.id).copied();
                         let state_label = match choice {
-                            None => "未解决（用 o 保留仓库 / t 采用 home / e 编辑器）",
-                            Some(ConflictChoice::KeepOurs) => "保留仓库侧",
-                            Some(ConflictChoice::TakeTheirs) => "采用 home 侧",
+                            None => "未解决",
+                            Some(ConflictChoice::KeepOurs) => "已选：保留仓库侧",
+                            Some(ConflictChoice::TakeTheirs) => "已选：采用 home 侧",
                         };
                         let head = format!("{marker} ── 冲突 {}  {state_label} ──", event.id);
                         let style = if is_cursor {
@@ -372,27 +415,42 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
                             selected_style().add_modifier(Modifier::BOLD)
                         };
                         body.push(DLine::new(head, style));
+                        let ours_label = match choice {
+                            Some(ConflictChoice::KeepOurs) => {
+                                "    仓库侧 (ours) 相比 HEAD 的改动  ← 当前选择"
+                            }
+                            _ => "    仓库侧 (ours) 相比 HEAD 的改动",
+                        };
+                        let theirs_label = match choice {
+                            Some(ConflictChoice::TakeTheirs) => {
+                                "    home 侧 (theirs) 相比 HEAD 的改动  ← 当前选择"
+                            }
+                            _ => "    home 侧 (theirs) 相比 HEAD 的改动",
+                        };
+                        push_diff_section(
+                            &mut body,
+                            &event.base_lines,
+                            &event.ours_lines,
+                            ours_label,
+                            Style::default()
+                                .fg(Color::Blue)
+                                .add_modifier(Modifier::BOLD),
+                            "      ",
+                        );
+                        push_diff_section(
+                            &mut body,
+                            &event.base_lines,
+                            &event.theirs_lines,
+                            theirs_label,
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                            "      ",
+                        );
                         body.push(DLine::new(
-                            "    <<<<<<< 仓库侧",
-                            Style::default().fg(Color::Blue),
+                            "    操作: o 保留仓库侧   t 采用 home 侧   e 用编辑器手动合并   Space 循环选择",
+                            Style::default().fg(Color::Yellow),
                         ));
-                        for line in &event.ours_lines {
-                            body.push(DLine::new(
-                                format!("    {}", line.trim_end_matches(['\r', '\n'])),
-                                Style::default().fg(Color::Blue),
-                            ));
-                        }
-                        body.push(DLine::new("    =======", dim_style()));
-                        body.push(DLine::new(
-                            "    >>>>>>> home",
-                            Style::default().fg(Color::Green),
-                        ));
-                        for line in &event.theirs_lines {
-                            body.push(DLine::new(
-                                format!("    {}", line.trim_end_matches(['\r', '\n'])),
-                                Style::default().fg(Color::Green),
-                            ));
-                        }
                     }
                 }
             }
@@ -644,7 +702,7 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
         match app.focus {
             Focus::List => "（Tab 进入）",
             Focus::Detail => {
-                "（j/k 选块/滚动，Space 切换，o/t 冲突，c 下一个冲突，e 编辑器，Esc 返回列表）"
+                "（j/k 选块/滚动，Space 切换，o/t 冲突，c 下一个冲突，e 编辑器，h/Esc 返回左侧）"
             }
         }
     );
@@ -858,10 +916,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else {
         match app.focus {
             Focus::List => {
-                "j/k 移动  h/l 折叠/展开  / 搜索  Space 切换/目录全选  Enter 展开/详情  a 全选  n 清空  f 筛选  s 应用  q 退出"
+                "j/k 移动  h 折叠/父目录  l 展开/进右侧  / 搜索  Space 切换/目录全选  a 全选  n 清空  f 筛选  s 应用  q 退出"
             }
             Focus::Detail => {
-                "j/k 选块/滚动  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  Ctrl-d/u 滚动  Esc/Tab 返回列表  s 应用  q 退出"
+                "j/k 选块/滚动  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  Ctrl-d/u 滚动  h/Esc 回左侧  s 应用  q 退出"
             }
         }
     };
