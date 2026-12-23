@@ -212,6 +212,8 @@ pub struct ApplyBatch {
 pub struct BatchFailure {
     pub state_idx: usize,
     pub message: String,
+    /// 若错误对应具体行号（例如冲突标记），用于跳转后定位。
+    pub line: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +233,7 @@ pub enum Modal {
         state_idx: usize,
         message: String,
         editor_available: bool,
+        line: Option<usize>,
     },
 }
 
@@ -262,6 +265,8 @@ pub struct App {
     pub search_editing: bool,
     /// vim 风格数字前缀（例如 5j）。
     pub pending_count: usize,
+    /// 已输入第一个 g，等待 gg。
+    pub pending_g: bool,
     pub list_cursor: usize,
     /// 列表视口顶部行号；由渲染时的平滑滚动更新。
     pub list_scroll: Cell<usize>,
@@ -437,6 +442,7 @@ impl App {
             search: String::new(),
             search_editing: false,
             pending_count: 0,
+            pending_g: false,
             list_cursor: 0,
             list_scroll: Cell::new(0),
             focus: Focus::List,
@@ -462,6 +468,7 @@ impl App {
         self.search.clear();
         self.search_editing = false;
         self.pending_count = 0;
+        self.pending_g = false;
         self.list_cursor = 0;
         self.list_scroll.set(0);
         self.detail_cursor = 0;
@@ -621,7 +628,8 @@ impl App {
     }
 
     /// 把光标和详情跳到指定候选：切回全部筛选、清空搜索、展开祖先目录。
-    fn jump_to_state(&mut self, state_idx: usize) {
+    /// `target_line` 用于把预览滚动到出问题的行附近。
+    fn jump_to_state(&mut self, state_idx: usize, target_line: Option<usize>) {
         let Some(state) = self.states.get(state_idx) else {
             return;
         };
@@ -651,6 +659,7 @@ impl App {
         self.detail_cursor = 0;
         self.detail_scroll = 0;
         self.focus = Focus::Detail;
+        let mut focused_conflict = false;
         if let DiffModel::ThreeWay {
             diff, resolutions, ..
         } = &self.states[state_idx].model
@@ -665,10 +674,55 @@ impl App {
                 _ => false,
             }) {
                 self.detail_cursor = pos;
+                focused_conflict = true;
             }
+        }
+        if !focused_conflict && let Some(line) = target_line {
+            self.focus_detail_line(state_idx, line);
         }
         self.clamp_detail_cursor();
         self.status = format!("已跳到 {rel}");
+    }
+
+    /// 把详情预览定位到指定文件行附近（用于冲突标记报错）。
+    fn focus_detail_line(&mut self, state_idx: usize, line: usize) {
+        let Some(state) = self.states.get(state_idx) else {
+            return;
+        };
+        match &state.model {
+            DiffModel::TwoWay { diff, .. } => {
+                let mut found = None;
+                for (block_idx, hunk) in diff.hunks.iter().enumerate() {
+                    for (i, dl) in diff.lines[hunk.display_start..hunk.display_end]
+                        .iter()
+                        .enumerate()
+                    {
+                        if dl.new_no == Some(line) || dl.old_no == Some(line) {
+                            found = Some((block_idx, 1 + i));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                if let Some((block_idx, offset)) = found {
+                    self.detail_cursor = block_idx;
+                    self.detail_scroll = offset.saturating_sub(3);
+                } else if !diff.hunks.is_empty() {
+                    self.detail_cursor = 0;
+                    self.detail_scroll = 0;
+                }
+            }
+            DiffModel::Added(_)
+            | DiffModel::ModifiedWhole(_)
+            | DiffModel::ModeOnly(_)
+            | DiffModel::Deleted(_) => {
+                self.detail_cursor = 0;
+                self.detail_scroll = line.saturating_sub(1).saturating_sub(3);
+            }
+            DiffModel::ThreeWay { .. } => {}
+        }
     }
 
     fn select_all_state_force(&mut self, state_idx: usize) {
@@ -1021,6 +1075,13 @@ impl App {
             resolutions.insert(event_id, choice);
             state.custom_override = None;
         }
+        self.status = format!(
+            "冲突 #{event_id}: {}",
+            match choice {
+                ConflictChoice::KeepOurs => "已选择保留仓库侧",
+                ConflictChoice::TakeTheirs => "已选择采用 home 侧",
+            }
+        );
     }
 
     fn apply_pending(&mut self, action: PendingAction) {
@@ -1048,6 +1109,7 @@ impl App {
             Modal::BatchError {
                 state_idx,
                 editor_available,
+                line,
                 ..
             } => {
                 if key.code == KeyCode::Char('e')
@@ -1055,11 +1117,11 @@ impl App {
                     && let Some(req) = self.build_editor_request(state_idx)
                 {
                     self.modal = None;
-                    self.jump_to_state(state_idx);
+                    self.jump_to_state(state_idx, line);
                     return Some(KeyOutcome::Editor(req));
                 }
                 self.modal = None;
-                self.jump_to_state(state_idx);
+                self.jump_to_state(state_idx, line);
             }
             Modal::SecretPrompt {
                 state_idx,
@@ -1189,12 +1251,26 @@ impl App {
             }
             return KeyOutcome::Continue;
         }
-        let motion_count = if self.pending_count > 0 {
-            self.pending_count
-        } else {
-            1
-        };
+        if key.code == KeyCode::Char('g') {
+            if self.pending_g {
+                self.pending_g = false;
+                let line = if self.pending_count > 0 {
+                    Some(self.pending_count)
+                } else {
+                    None
+                };
+                self.pending_count = 0;
+                self.goto_line_or_top(line);
+            } else {
+                self.pending_g = true;
+                self.status = "g 前缀：再按 g 到顶部（N gg 跳到第 N 行）".to_string();
+            }
+            return KeyOutcome::Continue;
+        }
+        let had_count = self.pending_count > 0;
+        let motion_count = if had_count { self.pending_count } else { 1 };
         self.pending_count = 0;
+        self.pending_g = false;
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('d') => {
@@ -1211,6 +1287,13 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return KeyOutcome::Quit,
+            KeyCode::Char('G') => {
+                if had_count {
+                    self.goto_line(motion_count);
+                } else {
+                    self.goto_bottom();
+                }
+            }
             KeyCode::Char('/') => {
                 self.search.clear();
                 self.search_editing = true;
@@ -1346,37 +1429,8 @@ impl App {
                     self.status = "已清空当前文件的选择".to_string();
                 }
             }
-            KeyCode::Char('o') if self.focus == Focus::Detail => {
-                if let Some(idx) = self.current_state_idx()
-                    && let Some(block) = self.states[idx].blocks().get(self.detail_cursor).copied()
-                    && let BlockRef::Event(event_id) = block
-                    && self.states[idx].blocks().iter().any(|_| true)
-                {
-                    let is_conflict = matches!(
-                        &self.states[idx].model,
-                        DiffModel::ThreeWay { diff, .. }
-                            if diff.events.iter().any(|e| e.id == event_id && e.kind == MergeEventKind::Conflict)
-                    );
-                    if is_conflict {
-                        self.set_conflict(idx, event_id, ConflictChoice::KeepOurs, false);
-                    }
-                }
-            }
-            KeyCode::Char('t') if self.focus == Focus::Detail => {
-                if let Some(idx) = self.current_state_idx()
-                    && let Some(block) = self.states[idx].blocks().get(self.detail_cursor).copied()
-                    && let BlockRef::Event(event_id) = block
-                {
-                    let is_conflict = matches!(
-                        &self.states[idx].model,
-                        DiffModel::ThreeWay { diff, .. }
-                            if diff.events.iter().any(|e| e.id == event_id && e.kind == MergeEventKind::Conflict)
-                    );
-                    if is_conflict {
-                        self.set_conflict(idx, event_id, ConflictChoice::TakeTheirs, false);
-                    }
-                }
-            }
+            KeyCode::Char('o') => self.resolve_conflict_key(ConflictChoice::KeepOurs),
+            KeyCode::Char('t') => self.resolve_conflict_key(ConflictChoice::TakeTheirs),
             KeyCode::Char('c') if self.focus == Focus::Detail => {
                 self.jump_next_conflict();
             }
@@ -1417,12 +1471,13 @@ impl App {
                     }
                 }
                 Err(failure) => {
-                    self.jump_to_state(failure.state_idx);
+                    self.jump_to_state(failure.state_idx, failure.line);
                     let editor_available = self.build_editor_request(failure.state_idx).is_some();
                     self.modal = Some(Modal::BatchError {
                         state_idx: failure.state_idx,
                         message: failure.message,
                         editor_available,
+                        line: failure.line,
                     });
                 }
             },
@@ -1434,11 +1489,96 @@ impl App {
     }
 
     fn scroll_detail(&mut self, down: bool, step: usize) {
+        let cap = self.detail_scroll_cap.get();
+        self.detail_scroll = self.detail_scroll.min(cap);
         if down {
-            let cap = self.detail_scroll_cap.get();
             self.detail_scroll = self.detail_scroll.saturating_add(step).min(cap);
         } else {
             self.detail_scroll = self.detail_scroll.saturating_sub(step);
+        }
+    }
+
+    fn goto_line_or_top(&mut self, line: Option<usize>) {
+        match line {
+            Some(line) => self.goto_line(line),
+            None => self.goto_line(1),
+        }
+    }
+
+    fn goto_line(&mut self, line: usize) {
+        match self.focus {
+            Focus::List => {
+                let len = self.list_rows().len();
+                if len > 0 {
+                    self.list_cursor = line.saturating_sub(1).min(len - 1);
+                }
+                self.detail_cursor = 0;
+                self.detail_scroll = 0;
+            }
+            Focus::Detail => {
+                let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
+                if blocks_len > 1 {
+                    self.detail_cursor = line.saturating_sub(1).min(blocks_len - 1);
+                    self.detail_scroll = 0;
+                } else {
+                    let cap = self.detail_scroll_cap.get();
+                    self.detail_scroll = line.saturating_sub(1).min(cap);
+                }
+            }
+        }
+    }
+
+    fn goto_bottom(&mut self) {
+        match self.focus {
+            Focus::List => {
+                let len = self.list_rows().len();
+                if len > 0 {
+                    self.list_cursor = len - 1;
+                }
+                self.detail_cursor = 0;
+                self.detail_scroll = 0;
+            }
+            Focus::Detail => {
+                let blocks_len = self.current_state().map(|s| s.blocks().len()).unwrap_or(0);
+                if blocks_len > 1 {
+                    self.detail_cursor = blocks_len - 1;
+                    self.detail_scroll = 0;
+                } else {
+                    self.detail_scroll = self.detail_scroll_cap.get();
+                }
+            }
+        }
+    }
+
+    fn resolve_conflict_key(&mut self, choice: ConflictChoice) {
+        if self.focus != Focus::Detail {
+            self.status = "请先按 l / Tab 进入右侧详情，再把光标移到冲突块后按 o/t".to_string();
+            return;
+        }
+        let Some(idx) = self.current_state_idx() else {
+            self.status = "当前没有选中的文件".to_string();
+            return;
+        };
+        let Some(block) = self.states[idx].blocks().get(self.detail_cursor).copied() else {
+            self.status = "当前没有可操作的块".to_string();
+            return;
+        };
+        match block {
+            BlockRef::Event(event_id) => {
+                let is_conflict = matches!(
+                    &self.states[idx].model,
+                    DiffModel::ThreeWay { diff, .. }
+                        if diff.events.iter().any(|e| e.id == event_id && e.kind == MergeEventKind::Conflict)
+                );
+                if is_conflict {
+                    self.set_conflict(idx, event_id, choice, false);
+                } else {
+                    self.status = "当前块不是冲突块；用 j/k 移到标有「冲突」的块".to_string();
+                }
+            }
+            _ => {
+                self.status = "当前块不是三路冲突块：文件内容自带的冲突标记请按 e 用编辑器处理（dotsync 不会生成或修改它们）".to_string();
+            }
         }
     }
 
@@ -1581,13 +1721,15 @@ impl App {
             if let Some(marker) = rep.markers.first() {
                 return Err(BatchFailure {
                     state_idx,
-                    message: format!("{r} 仍包含冲突标记（第 {} 行）", marker.line),
+                    message: format!("{r} 内容中已存在冲突标记（第 {} 行）", marker.line),
+                    line: Some(marker.line),
                 });
             }
             if let Some(SyntaxOutcome::Failed(msg)) = &rep.syntax {
                 return Err(BatchFailure {
                     state_idx,
                     message: format!("{r} 语法校验失败: {msg}"),
+                    line: None,
                 });
             }
             rep
@@ -1912,12 +2054,14 @@ impl App {
                                             .collect::<Vec<_>>()
                                             .join(", ")
                                     ),
+                                    line: None,
                                 });
                             }
                             Err(ThreeWayError::EventOverlap) => {
                                 return Err(BatchFailure {
                                     state_idx,
                                     message: format!("{rel} 的合并事件发生重叠（内部错误）"),
+                                    line: None,
                                 });
                             }
                         }
@@ -2256,6 +2400,8 @@ mod tests {
         press(&mut app, 'x');
         assert_eq!(app.focus, Focus::Detail);
         press(&mut app, 't');
+        assert!(app.status.contains("冲突 #0"), "status={}", app.status);
+        assert!(app.status.contains("home"), "status={}", app.status);
         press(&mut app, 's');
         assert!(
             matches!(app.modal, Some(Modal::ConfirmApply(_))),
@@ -2503,9 +2649,26 @@ mod tests {
         // Space 仍然是整文件选择开关
         press(&mut app, ' ');
         assert!(app.states[0].has_selection());
-        // Esc 回到列表
+        // gg 到顶、G 到底、N G 到第 N 行
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::List);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        assert_eq!(app.detail_scroll, 20);
+        press(&mut app, 'g');
+        press(&mut app, 'g');
+        assert_eq!(app.detail_scroll, 0);
+        press(&mut app, '1');
+        press(&mut app, '0');
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        assert_eq!(app.detail_scroll, 9);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        // 列表也能 gg / G
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+        assert_eq!(app.list_cursor, app.list_rows().len() - 1);
+        press(&mut app, 'g');
+        press(&mut app, 'g');
+        assert_eq!(app.list_cursor, 0);
     }
 
     #[test]
@@ -2575,5 +2738,48 @@ mod tests {
         let _ = picker.handle_key(key('2'));
         let _ = picker.handle_key(key('k'));
         assert_eq!(picker.cursor, 1);
+    }
+
+    #[test]
+    fn conflict_marker_error_jumps_to_line_and_explains_source() {
+        let mut text = String::new();
+        for i in 0..80 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        text.push_str("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n");
+        let (_tmp, mut app) = setup(&[(".config/foo/big.py", &text)], &[]);
+        press(&mut app, ' '); // 选 .config 目录
+        press(&mut app, 's');
+        let line = match &app.modal {
+            Some(Modal::BatchError { line, .. }) => *line,
+            other => panic!("expected BatchError, got {other:?}"),
+        };
+        assert_eq!(line, Some(81));
+        assert_eq!(app.focus, Focus::Detail);
+        assert!(
+            app.detail_scroll >= 70,
+            "preview should jump near line 81, scroll={}",
+            app.detail_scroll
+        );
+    }
+
+    #[test]
+    fn ot_on_non_conflict_block_gives_feedback_instead_of_silence() {
+        let (_tmp, mut app) = setup(&[(".zshrc", "alias x=y\n")], &[]);
+        // 整文件候选详情
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Detail);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(app.status.contains("不是"), "status={}", app.status);
+        assert!(!app.status.is_empty());
+        // 列表焦点按 o 也会提示
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::List);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(
+            app.status.contains("详情") || app.status.contains("进入"),
+            "status={}",
+            app.status
+        );
     }
 }

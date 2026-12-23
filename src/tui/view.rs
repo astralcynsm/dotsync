@@ -6,6 +6,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use std::collections::BTreeSet;
 
 #[derive(Clone)]
 struct DLine {
@@ -43,6 +44,35 @@ fn cursor_style() -> Style {
 
 fn selected_style() -> Style {
     Style::default().fg(Color::Green)
+}
+
+fn secret_style() -> Style {
+    Style::default()
+        .fg(Color::Black)
+        .bg(Color::Yellow)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn marker_style() -> Style {
+    Style::default()
+        .fg(Color::White)
+        .bg(Color::Red)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn has_conflict_marker(text: &str) -> bool {
+    let t = text.trim_start();
+    let t = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ' || c == '|');
+    t.starts_with("<<<<<<<") || t.starts_with("=======") || t.starts_with(">>>>>>>")
+}
+
+fn secret_lines(state: &super::app::CandidateState) -> BTreeSet<usize> {
+    state
+        .findings
+        .iter()
+        .filter(|f| f.line > 0)
+        .map(|f| f.line)
+        .collect()
 }
 
 struct DetailView {
@@ -102,10 +132,19 @@ fn push_diff_section(
     let diff = TwoWayDiff::from_text(&base_text, &side_text);
     for line in &diff.lines {
         let text = line.text.trim_end_matches(['\r', '\n']);
-        let (prefix, style) = match line.tag {
-            LineTag::Equal => ("  ", dim_style()),
-            LineTag::Delete => ("- ", Style::default().fg(Color::Red)),
-            LineTag::Insert => ("+ ", Style::default().fg(Color::Green)),
+        let style = if has_conflict_marker(text) {
+            marker_style()
+        } else {
+            match line.tag {
+                LineTag::Equal => dim_style(),
+                LineTag::Delete => Style::default().fg(Color::Red),
+                LineTag::Insert => Style::default().fg(Color::Green),
+            }
+        };
+        let prefix = match line.tag {
+            LineTag::Equal => "  ",
+            LineTag::Delete => "- ",
+            LineTag::Insert => "+ ",
         };
         body.push(DLine::new(format!("{indent}{prefix}{text}"), style));
     }
@@ -179,14 +218,35 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
             Style::default().fg(Color::Yellow),
         ));
     }
-    if state.is_flagged() && !state.secret_ack {
+    if !state.findings.is_empty() {
         header.push(DLine::new(
             format!(
-                "! 疑似敏感信息：{} 处命中，默认不选（选中时会询问是否用占位符）",
-                state.findings.len()
+                "! 疑似敏感信息：{} 处命中（默认不选；命中行已高亮）{}",
+                state.findings.len(),
+                if state.secret_ack { "；已确认" } else { "" }
             ),
             Style::default().fg(Color::Yellow),
         ));
+        for finding in state.findings.iter().take(8) {
+            let loc = if finding.line == 0 {
+                "文件名".to_string()
+            } else {
+                format!("第 {} 行", finding.line)
+            };
+            header.push(DLine::new(
+                format!("    {loc}: {} [{}]", finding.description, finding.rule),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        if state.findings.len() > 8 {
+            header.push(DLine::new(
+                format!(
+                    "    … 另有 {} 处命中（见文件内高亮行）",
+                    state.findings.len() - 8
+                ),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
     }
     if let Some(ph) = &state.placeholder
         && state.placeholder_selected
@@ -255,8 +315,17 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
             } else {
                 preview_lines(state.candidate.home.as_ref(), max)
             };
-            for line in lines {
-                body.push(DLine::new(line, plain_style()));
+            let secret = secret_lines(state);
+            for (idx, line) in lines.into_iter().enumerate() {
+                let line_no = idx + 1;
+                let style = if has_conflict_marker(&line) {
+                    marker_style()
+                } else if secret.contains(&line_no) {
+                    secret_style()
+                } else {
+                    plain_style()
+                };
+                body.push(DLine::new(line, style));
             }
             let _ = w;
         }
@@ -264,11 +333,17 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
             block_starts.push(0);
             body.push(DLine::new("将从仓库删除（不动 home）：", plain_style()));
             for line in preview_lines(state.candidate.repo.as_ref(), 2000) {
-                body.push(DLine::new(line, Style::default().fg(Color::Red)));
+                let style = if has_conflict_marker(&line) {
+                    marker_style()
+                } else {
+                    Style::default().fg(Color::Red)
+                };
+                body.push(DLine::new(line, style));
             }
             let _ = w;
         }
         DiffModel::TwoWay { diff, selected } => {
+            let secret = secret_lines(state);
             for hunk in &diff.hunks {
                 let bidx = block_starts.len();
                 block_starts.push(body.len());
@@ -295,7 +370,7 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
                 };
                 body.push(DLine::new(head, style));
                 for line in &diff.lines[hunk.display_start..hunk.display_end] {
-                    let (prefix, style) = match line.tag {
+                    let (prefix, base_style) = match line.tag {
                         LineTag::Equal => ("  ", dim_style()),
                         LineTag::Delete => {
                             if is_selected {
@@ -311,6 +386,13 @@ fn build_detail(state: &super::app::CandidateState, app: &App) -> DetailView {
                                 ("+ ", dim_style())
                             }
                         }
+                    };
+                    let style = if has_conflict_marker(&line.text) {
+                        marker_style()
+                    } else if line.new_no.is_some_and(|n| secret.contains(&n)) {
+                        secret_style()
+                    } else {
+                        base_style
                     };
                     let old_no = line
                         .old_no
@@ -628,12 +710,14 @@ fn render_directory_detail(
         "状态: 折叠".to_string()
     }));
     lines.push(Line::from(format!(
-        "文件: {total} 个（新增 {added} / 修改 {modified} / 删除 {deleted}）"
+        "本目录候选: {total} 个（新增 {added} / 修改 {modified} / 删除 {deleted}）"
     )));
-    lines.push(Line::from(format!("已选: {selected}/{total}")));
+    lines.push(Line::from(format!(
+        "本目录已选: {selected}/{total}（顶部为全部已选）"
+    )));
     if flagged > 0 {
         lines.push(Line::from(Span::styled(
-            format!("! 未确认的疑似敏感文件: {flagged}（目录全选会跳过它们）"),
+            format!("! 本目录未确认疑似敏感文件: {flagged}（目录全选会跳过它们）"),
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -684,15 +768,16 @@ fn render_detail(frame: &mut Frame, app: &App, area: Rect) {
     }
     let current_idx = app.detail_cursor;
     let block_start = detail.block_starts.get(current_idx).copied().unwrap_or(0);
-    let offset = block_start.saturating_add(app.detail_scroll);
     let body_height = inner_height.saturating_sub(header_len);
     if body_height == 0 {
         // 空间极小时至少显示一行正文
     }
     let take = body_height.max(1);
     let max_offset = detail.body.len().saturating_sub(take);
-    app.detail_scroll_cap
-        .set(max_offset.saturating_sub(block_start));
+    let max_extra = max_offset.saturating_sub(block_start);
+    app.detail_scroll_cap.set(max_extra);
+    let effective_scroll = app.detail_scroll.min(max_extra);
+    let offset = block_start.saturating_add(effective_scroll);
     let start = offset.min(detail.body.len());
     for line in detail.body.iter().skip(start).take(take) {
         lines.push(Line::from(Span::styled(line.text.clone(), line.style)));
@@ -842,6 +927,7 @@ fn render_batch_error_modal(frame: &mut Frame, app: &App, rect: Rect) {
         state_idx,
         message,
         editor_available,
+        line,
     }) = &app.modal
     else {
         return;
@@ -859,15 +945,19 @@ fn render_batch_error_modal(frame: &mut Frame, app: &App, rect: Rect) {
     lines.push(Line::from(message.clone()));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "已跳到目标文件详情。",
+        if let Some(line) = line {
+            format!("已跳到第 {line} 行附近（命中行已高亮）。")
+        } else {
+            "已跳到目标文件详情。".to_string()
+        },
         Style::default().fg(Color::Cyan),
     )));
     lines.push(Line::from(
-        "冲突标记（<<<<<<< / ======= / >>>>>>>）需要手动删除或解决。",
+        "注意：<<<<<<< / ======= / >>>>>>> 是该文件现有内容自带的，不是 dotsync 生成的；dotsync 还没有写入任何文件。",
     ));
     if *editor_available {
         lines.push(Line::from(
-            "按 e 用编辑器打开该文件并解决；保存后会自动重新检查，再按 s 应用。",
+            "按 e 用编辑器打开该文件，删除或解决这些标记；保存后会自动重新检查，再按 s 应用。",
         ));
     } else {
         lines.push(Line::from(
@@ -895,11 +985,12 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let selected = app.states.iter().filter(|s| s.has_selection()).count();
     let header_text = format!(
-        "dotsync  仓库: {}  home: {}  候选: {}  已选: {}  跳过: {}",
+        "dotsync  仓库: {}  home: {}  候选: {}  已选: {}/{}  扫描跳过(不计入候选): {}",
         app.repo.display(),
         app.home.display(),
         app.states.len(),
         selected,
+        app.states.len(),
         app.skipped.len()
     );
     frame.render_widget(Paragraph::new(header_text).style(bold_style()), chunks[0]);
@@ -916,10 +1007,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else {
         match app.focus {
             Focus::List => {
-                "j/k 移动  h 折叠/父目录  l 展开/进右侧  / 搜索  Space 切换/目录全选  a 全选  n 清空  f 筛选  s 应用  q 退出"
+                "j/k 移动  gg/G 顶/底  10j/10k  h 折叠/父目录  l 展开/进右侧  / 搜索  Space 切换/目录全选  a 全选  n 清空  f 筛选  s 应用  q 退出"
             }
             Focus::Detail => {
-                "j/k 选块/滚动  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  Ctrl-d/u 滚动  h/Esc 回左侧  s 应用  q 退出"
+                "j/k 选块/滚动  gg/G 顶/底  10j/10k  Space 切换  o/t 冲突取舍  c 下一个冲突  a 全选  n 清空  e 编辑器  h/Esc 回左侧  s 应用  q 退出"
             }
         }
     };
