@@ -1,7 +1,6 @@
-小rust TUI工具
+Small rust TUI tool for dotfile sync since I've had enough of symbolic links. 
+Most of them written by Claude Code, no .cladue/ in repo cuz I'm deceiving myself
 
-claude写的。没有.claude/是因为我在自欺欺人
+I think I'm just simply too lazy on researching how to use chezmoi or stow so why not create one myself which solve my everyday issue
 
-作用类似于chezmoi，但是更直观一点，方便管理。作用是以项目根目录为$HOME，然后能通过TUI和toml文件手动管理需要git管理的内容
-
-细则见MANUAL.md
+Will prob replenish simple startups and tutorials here later on but for now please check MANUAL.md first (only in Chinese, don't ask why). 
